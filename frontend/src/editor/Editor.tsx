@@ -1,10 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, errMsg, type Project, type Region } from '../services/api'
+import { api, errMsg, glossaryToText, type Project, type Region } from '../services/api'
 import { ErrorBox, Loading, OkBox, StatusBadge, Toggle } from '../components/ui'
 
 type ViewMode = 'translated' | 'original' | 'side'
 const clone = (r: Region[]): Region[] => JSON.parse(JSON.stringify(r)) as Region[]
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+const escapeRe = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** Ek text me shabd kitni baar aaya, aur badla hua text kya hoga. */
+function replaceCount(text: string, find: string, repl: string, wholeWord: boolean, matchCase: boolean): { count: number; text: string } {
+  if (!find || !text) return { count: 0, text }
+  const re = new RegExp(wholeWord ? `\\b${escapeRe(find)}\\b` : escapeRe(find), matchCase ? 'g' : 'gi')
+  const hits = text.match(re)
+  if (!hits) return { count: 0, text }
+  return { count: hits.length, text: text.replace(re, repl) }
+}
 
 export default function Editor({ projectId, initialPage, back }: {
   projectId: string
@@ -33,6 +43,17 @@ export default function Editor({ projectId, initialPage, back }: {
     origBbox?: [number, number, number, number]; origPan?: { x: number; y: number }; snapshot: Region[]
   }>(null)
   const focusSnapshot = useRef<Region[] | null>(null)
+  // Find-replace (poora chapter) + glossary
+  const [frFind, setFrFind] = useState('')
+  const [frRepl, setFrRepl] = useState('')
+  const [frWholeWord, setFrWholeWord] = useState(false)
+  const [frMatchCase, setFrMatchCase] = useState(false)
+  const [frOriginal, setFrOriginal] = useState(false)
+  const [frBusy, setFrBusy] = useState('')
+  const [frUndo, setFrUndo] = useState<{ label: string; pages: { page: number; regions: Region[] }[] } | null>(null)
+  const [glossary, setGlossary] = useState('')
+  const [glossaryMsg, setGlossaryMsg] = useState('')
+  const [glossaryBusy, setGlossaryBusy] = useState(false)
 
   const applyPage = useCallback((p: Project, pageNum: number) => {
     const pg = (p.pages ?? []).find((x) => x.page === pageNum) ?? (p.pages ?? [])[0]
@@ -146,6 +167,105 @@ export default function Editor({ projectId, initialPage, back }: {
     commit([...regions, r]); setSelectedId(id)
   }
 
+  // ---- Find-replace: poore chapter/project ke saare page ek saath ----
+  // Current page ke bina-save changes bhi gin-ti me shamil hain.
+  function frScan(pages: { page: number; regions: Region[] }[]) {
+    let total = 0
+    const perPage: { page: number; count: number; before: Region[]; after: Region[] }[] = []
+    for (const pg of pages) {
+      let count = 0
+      const after = pg.regions.map((r) => {
+        const t = replaceCount(r.translation || '', frFind, frRepl, frWholeWord, frMatchCase)
+        count += t.count
+        let next = t.count ? { ...r, translation: t.text } : r
+        if (frOriginal) {
+          const o = replaceCount(r.original_text || '', frFind, frRepl, frWholeWord, frMatchCase)
+          count += o.count
+          if (o.count) next = { ...next, original_text: o.text }
+        }
+        return next
+      })
+      if (count > 0) { total += count; perPage.push({ page: pg.page, count, before: clone(pg.regions), after }) }
+    }
+    return { total, perPage }
+  }
+  const frPreview = frFind.trim()
+    ? frScan((project?.pages ?? []).map((p) => ({ page: p.page, regions: p.page === page ? regions : (p.regions ?? []) })))
+    : null
+
+  async function frApply() {
+    if (!frFind.trim() || frBusy) return
+    setFrBusy('Taza haal la raha hoon…'); setError(''); setOk('')
+    try {
+      // Server se taza project lao, par current page ke bina-save changes rakho.
+      const fresh = await api.getProject(projectId)
+      const pages = (fresh.pages ?? []).map((p) => ({ page: p.page, regions: p.page === page ? regions : clone(p.regions ?? []) }))
+      const { total, perPage } = frScan(pages)
+      if (total === 0) { setOk(`"${frFind}" kahin nahi mila — kuch nahi badla.`); return }
+      if (!window.confirm(`"${frFind}" → "${frRepl}"\nKul ${total} jagah, ${perPage.length} page par badlega (${perPage.map((x) => `page ${x.page}: ${x.count}`).join(', ')}).\nBadlaav turant save bhi ho jayega. Karein?`)) return
+      const donePages: { page: number; regions: Region[] }[] = []
+      try {
+        for (const x of perPage) {
+          setFrBusy(`Page ${x.page} save ho raha hai… (${donePages.length + 1}/${perPage.length})`)
+          await api.putRegions(projectId, x.page, x.after)
+          donePages.push({ page: x.page, regions: x.before })
+          if (x.page === page) { undoStack.current.push(clone(regions)); redoStack.current = []; setRegions(clone(x.after)); setDirty(false) }
+        }
+      } catch (e) {
+        if (donePages.length) setFrUndo({ label: `"${frFind}" → "${frRepl}"`, pages: donePages })
+        setProject(await api.getProject(projectId).catch(() => fresh))
+        setBust(Date.now())
+        setError(`Beech me ruk gaya: ${donePages.length}/${perPage.length} page badle, baki nahi. Wajah: ${errMsg(e)}${donePages.length ? ' Neeche wale Undo se badle hue page wapas ho jayenge.' : ''}`)
+        return
+      }
+      setFrUndo({ label: `"${frFind}" → "${frRepl}" (${total} jagah)`, pages: donePages })
+      setProject(await api.getProject(projectId).catch(() => fresh))
+      setBust(Date.now()); setHistTick((t) => t + 1)
+      setOk(`Ho gaya: "${frFind}" → "${frRepl}" kul ${total} jagah, ${perPage.length} page par badal gaya aur save bhi ho gaya. Galti lage to neeche "Find-Replace Undo" dabao.`)
+    } catch (e) { setError(errMsg(e)) }
+    finally { setFrBusy('') }
+  }
+
+  async function frUndoApply() {
+    if (!frUndo || frBusy) return
+    setFrBusy('Undo ho raha hai…'); setError(''); setOk('')
+    try {
+      for (const x of frUndo.pages) {
+        await api.putRegions(projectId, x.page, x.regions)
+        if (x.page === page) { setRegions(clone(x.regions)); setDirty(false) }
+      }
+      setProject(await api.getProject(projectId))
+      setBust(Date.now())
+      setOk(`Undo ho gaya: ${frUndo.label} wala badlaav ${frUndo.pages.length} page par wapas purana ho gaya.`)
+      setFrUndo(null)
+    } catch (e) { setError(`Undo pura nahi hua: ${errMsg(e)}`) }
+    finally { setFrBusy('') }
+  }
+
+  // ---- Glossary: naam/shabd har page par ek jaise rahein ----
+  useEffect(() => {
+    let alive = true
+    api.getGlossary(projectId)
+      .then((d) => { if (alive) setGlossary(glossaryToText(d)) })
+      .catch(() => { if (alive) setGlossaryMsg('Glossary backend se nahi mili (backend purana ho sakta hai). Neeche likh kar save karke dekho.') })
+    return () => { alive = false }
+  }, [projectId])
+
+  async function saveGlossary() {
+    setGlossaryBusy(true); setGlossaryMsg('')
+    try {
+      const res = await api.putGlossary(projectId, glossary)
+      const back = glossaryToText(res)
+      if (back) setGlossary(back)
+      setGlossaryMsg('Glossary save ho gayi. Agli baar process karne par ye naam/shabd ek jaise rakhe jayenge.')
+    } catch (e) {
+      const m = errMsg(e)
+      setGlossaryMsg(/404|not found/i.test(m)
+        ? 'Glossary wali suvidha backend me abhi nahi mili (404) — backend update ke baad chalegi. Likha hua yahan rehne do, save baad me kar lena.'
+        : `Glossary save nahi hui: ${m}`)
+    } finally { setGlossaryBusy(false) }
+  }
+
   function changePage(n: number) {
     if (dirty && !window.confirm('Bina save kiye page badlein? Changes kho jayenge.')) return
     setZoom(1); setPan({ x: 0, y: 0 }); setBust(Date.now())
@@ -210,6 +330,56 @@ export default function Editor({ projectId, initialPage, back }: {
               <button className="btn-primary ml-auto" disabled={saving} onClick={() => void save()}>{saving ? 'Save ho raha…' : 'Save Karo'}</button>
             </div>
             <p className="text-xs text-slate-400">Image ko drag karke pan karo. Region (box) ko drag karke move karo, chune hue box ke neeche-dahine kone se resize karo. Peela box = review/overflow warning.</p>
+
+            <div className="card p-4 space-y-3">
+              <div>
+                <h2 className="font-bold text-sm">Naam / Shabd Badlo — Poora Chapter Ek Saath</h2>
+                <p className="text-xs text-slate-400 mt-0.5">Ek naam ya shabd saare page me dhoondh kar ek baar me badal do. Badalne se pehle gin-ti dikhegi, aur galti ho to undo bhi chalega.</p>
+              </div>
+              <div className="grid sm:grid-cols-[1fr_1fr_auto] gap-2 items-end">
+                <div>
+                  <label className="label">Dhoondho (purana naam/shabd)</label>
+                  <input className="input" value={frFind} onChange={(e) => setFrFind(e.target.value)} placeholder="jaise Kaido" />
+                </div>
+                <div>
+                  <label className="label">Badlo (naya naam/shabd)</label>
+                  <input className="input" value={frRepl} onChange={(e) => setFrRepl(e.target.value)} placeholder="jaise Kaido Bhai" />
+                </div>
+                <button className="btn-primary" disabled={!frFind.trim() || !!frBusy || !frPreview || frPreview.total === 0} onClick={() => void frApply()}>
+                  {frBusy || 'Saare Page me Badlo'}
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-x-5 gap-y-2">
+                <Toggle checked={frWholeWord} onChange={setFrWholeWord} label="Poora shabd hi badlo (aadha shabd nahi)" />
+                <Toggle checked={frMatchCase} onChange={setFrMatchCase} label="Bade-chhote akshar ka dhyaan rakho (Kaido ≠ kaido)" />
+                <Toggle checked={frOriginal} onChange={setFrOriginal} label="English (original) me bhi badlo" />
+              </div>
+              {frFind.trim() && (
+                <p className="text-sm">
+                  {frPreview && frPreview.total > 0
+                    ? <>Milega: <b>{frPreview.total} jagah</b>, <b>{frPreview.perPage.length} page</b> par ({frPreview.perPage.map((x) => `page ${x.page}: ${x.count}`).join(', ')}). Badlaav save bhi ho jayega.</>
+                    : <span className="text-slate-400">"{frFind}" {frOriginal ? 'Hinglish/English' : 'Hinglish'} me kahin nahi mila.</span>}
+                </p>
+              )}
+              {frUndo && (
+                <div className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2">
+                  <span className="text-sm flex-1">Aakhri badlaav: <b>{frUndo.label}</b> — {frUndo.pages.length} page par hua tha.</span>
+                  <button className="btn-ghost" disabled={!!frBusy} onClick={() => void frUndoApply()}>Find-Replace Undo Karo</button>
+                </div>
+              )}
+              <div className="border-t border-line pt-3 space-y-2">
+                <div>
+                  <h3 className="font-bold text-sm">Glossary — Naam Har Page Par Ek Jaise</h3>
+                  <p className="text-xs text-slate-400 mt-0.5">Ek line me ek naam likho: <code>English = Hinglish</code> (jaise <code>Kaido = Kaido</code> ya <code>senpai = senpai</code>). Agli baar process karne par app inhe ek jaisa rakhega.</p>
+                </div>
+                <textarea className="input" rows={3} value={glossary} onChange={(e) => setGlossary(e.target.value)}
+                  placeholder={'Kaido = Kaido\nYamada = Yamada'} />
+                <div className="flex flex-wrap items-center gap-3">
+                  <button className="btn-ghost" disabled={glossaryBusy} onClick={() => void saveGlossary()}>{glossaryBusy ? 'Save ho raha hai…' : 'Glossary Save Karo'}</button>
+                  {glossaryMsg && <span className="text-xs text-slate-300">{glossaryMsg}</span>}
+                </div>
+              </div>
+            </div>
 
             <div className="grid lg:grid-cols-[1fr_360px] gap-4 items-start">
               <div className="card p-3 overflow-hidden">
