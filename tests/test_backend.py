@@ -1,0 +1,294 @@
+"""MangaSub backend tests. Run: .venv/bin/python -m pytest tests/ -q
+(or plain: .venv/bin/python tests/test_backend.py)"""
+import io
+import os
+import stat
+import sys
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+
+# Isolated storage BEFORE importing the app
+_TMP = tempfile.mkdtemp(prefix="mangasub-test-")
+os.environ["MANGASUB_STORAGE"] = _TMP
+os.environ["MANGASUB_RETRY_BASE"] = "0.01"
+
+BACKEND = Path(__file__).resolve().parents[1] / "backend"
+sys.path.insert(0, str(BACKEND))
+
+import fitz  # noqa: E402
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from PIL import Image, ImageDraw  # noqa: E402
+
+from main import app  # noqa: E402
+
+client = TestClient(app)
+STATE = {}
+PAGE_W, PAGE_H = 600, 800
+
+
+def make_pdf_bytes(pages=2):
+    doc = fitz.open()
+    texts = ["Hello, how are you today?", "I am fine, thank you very much!"]
+    for i in range(pages):
+        page = doc.new_page(width=PAGE_W, height=PAGE_H)
+        # bubble-like ellipse
+        page.draw_oval(fitz.Rect(100, 100, 500, 320), color=(0, 0, 0), width=2)
+        page.insert_textbox(fitz.Rect(150, 170, 450, 260), texts[i % len(texts)],
+                            fontsize=22, align=1)
+        page.insert_text((80, 700), f"Page {i + 1} narration text here.", fontsize=14)
+    buf = doc.tobytes()
+    doc.close()
+    return buf
+
+
+def norm(x, y):
+    return [x / PAGE_W * 1000, y / PAGE_H * 1000]
+
+
+def bubble_region(translation="Namaste, tum kaise ho aaj?"):
+    x1, y1 = norm(150, 170)
+    x2, y2 = norm(450, 260)
+    bx1, by1 = norm(110, 110)
+    bx2, by2 = norm(490, 310)
+    return {
+        "id": "r1", "original_text": "Hello, how are you today?",
+        "translation": translation, "region_type": "dialogue",
+        "bbox": [x1, y1, x2, y2], "bubble_bbox": [bx1, by1, bx2, by2],
+        "polygon": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]],
+        "reading_order": 1, "confidence": 0.95, "preserve_original": False,
+        "needs_review": False, "font_size_pct": 100, "bold": False,
+        "italic": False, "alignment": "center", "overflow": False,
+    }
+
+
+def wait_project(pid, statuses, timeout=15):
+    deadline = time.time() + timeout
+    project = None
+    while time.time() < deadline:
+        project = client.get(f"/api/projects/{pid}").json()
+        if project["status"] in statuses:
+            return project
+        time.sleep(0.1)
+    raise AssertionError(f"project status {project and project['status']} not in {statuses}")
+
+
+def test_health_and_settings_roundtrip():
+    assert client.get("/api/health").json() == {"ok": True}
+    settings = client.get("/api/settings").json()
+    for field in ("style", "font_family", "font_size_pct", "text_color", "alignment",
+                  "dpi", "confidence_threshold", "preserve_sfx", "auto_translate",
+                  "manual_review"):
+        assert field in settings
+    settings.update({"style": "Casual", "dpi": 200, "font_size_pct": 90,
+                     "preserve_sfx": True})
+    saved = client.put("/api/settings", json=settings).json()
+    assert saved["style"] == "Casual" and saved["dpi"] == 200
+    assert client.get("/api/settings").json()["font_size_pct"] == 90
+    # restore defaults-ish for later tests
+    settings.update({"style": "Natural", "font_size_pct": 100})
+    client.put("/api/settings", json=settings)
+
+
+def test_upload_and_render():
+    resp = client.post(
+        "/api/projects",
+        files={"file": ("chapter1.pdf", make_pdf_bytes(2), "application/pdf")},
+        data={"dpi": "200"})
+    assert resp.status_code == 200, resp.text
+    project = resp.json()
+    STATE["pid"] = project["id"]
+    assert project["status"] == "uploaded"
+    assert project["page_count"] == 2
+    assert len(project["pages"]) == 2
+    for page in project["pages"]:
+        assert page["status"] == "pending"
+        assert page["regions"] == [] and page["error"] is None
+        assert page["width"] > 1000 and page["height"] > 1000
+    # rendered original image served, translated not yet -> clean 404
+    img = client.get(f"/api/projects/{STATE['pid']}/pages/1/image/original")
+    assert img.status_code == 200 and img.content[:8] == b"\x89PNG\r\n\x1a\n"
+    missing = client.get(f"/api/projects/{STATE['pid']}/pages/1/image/translated")
+    assert missing.status_code == 404
+    # list + get
+    assert any(p["id"] == STATE["pid"] for p in client.get("/api/projects").json())
+    assert client.get(f"/api/projects/{STATE['pid']}").json()["id"] == STATE["pid"]
+    assert client.get("/api/projects/nope").status_code == 404
+
+
+def test_invalid_pdf_rejected():
+    resp = client.post("/api/projects",
+                       files={"file": ("fake.pdf", b"not a pdf at all", "application/pdf")})
+    assert resp.status_code == 400
+
+
+def test_process_without_key_fails_cleanly_no_fake_regions():
+    pid = STATE["pid"]
+    resp = client.post(f"/api/projects/{pid}/process", json={"pages": None})
+    assert resp.status_code == 200
+    project = wait_project(pid, {"paused", "failed", "cancelled", "completed"})
+    assert project["status"] in ("paused", "failed")
+    assert project["error"] and "API" in project["error"]
+    page1 = project["pages"][0]
+    assert page1["status"] in ("failed", "paused")
+    assert page1["regions"] == []  # bilkul fake result nahi
+    assert page1["error"]
+    # cancel endpoint works too
+    assert client.post(f"/api/projects/{pid}/cancel").status_code == 200
+
+
+def test_keys_masked_never_leaked():
+    fake = "AIzaSyFAKEKEYFORTEST1234wxyz"
+    STATE["fake_key"] = fake
+    resp = client.put("/api/keys/1", json={"api_key": fake})
+    assert resp.status_code == 200
+    assert fake not in resp.text
+    data = client.get("/api/keys").json()
+    assert fake not in str(data)
+    assert len(data["slots"]) == 5
+    slot1 = data["slots"][0]
+    assert slot1["configured"] is True
+    assert slot1["masked"] == "••••wxyz"
+    assert slot1["active"] is True and data["active_slot"] == 1
+    assert data["slots"][1]["configured"] is False
+    assert data["slots"][1]["masked"] is None
+    # model set + activate
+    resp = client.put("/api/keys/1/model", json={"model": "models/gemini-test"})
+    assert resp.json()["slots"][0]["model"] == "models/gemini-test"
+    assert fake not in resp.text
+    assert client.post("/api/keys/2/activate").status_code == 400  # khaali slot
+    # keys.json permission 0600
+    keys_file = Path(_TMP) / "keys.json"
+    assert stat.S_IMODE(keys_file.stat().st_mode) == 0o600
+
+
+def test_key_test_endpoint_bad_key_ok_false():
+    resp = client.post("/api/keys/1/test")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is False
+    assert data["error"]
+    assert STATE["fake_key"] not in resp.text
+    # empty slot also ok:false
+    assert client.post("/api/keys/3/test").json()["ok"] is False
+
+
+def test_retranslate_without_model_clean_error():
+    pid = STATE["pid"]
+    # pehle ek region daalo taaki retranslate try ho sake
+    page = client.put(f"/api/projects/{pid}/pages/1/regions",
+                      json={"regions": [bubble_region()]}).json()
+    assert page["status"] == "done"
+    # slot 2 me key hai par model nahi -> active karke retranslate
+    client.put("/api/keys/2", json={"api_key": "AIzaSyANOTHERFAKEKEY5678abcd"})
+    client.post("/api/keys/2/activate")
+    resp = client.post(f"/api/projects/{pid}/pages/1/regions/r1/retranslate")
+    assert resp.status_code == 400
+    assert "model" in resp.json()["detail"].lower()
+    client.post("/api/keys/1/activate")  # wapas
+
+
+def test_regions_put_retypesets():
+    pid = STATE["pid"]
+    page = client.put(f"/api/projects/{pid}/pages/1/regions",
+                      json={"regions": [bubble_region("Namaste dost, kya haal hai?")]}).json()
+    assert page["regions"][0]["translation"] == "Namaste dost, kya haal hai?"
+    assert page["regions"][0]["overflow"] is False
+    for kind in ("cleaned", "translated"):
+        img = client.get(f"/api/projects/{pid}/pages/1/image/{kind}")
+        assert img.status_code == 200 and img.content[:8] == b"\x89PNG\r\n\x1a\n"
+    # page 2 bhi done karo taaki export poora ho
+    client.put(f"/api/projects/{pid}/pages/2/regions",
+               json={"regions": [bubble_region("Main theek hoon, shukriya!")]})
+    project = client.get(f"/api/projects/{pid}").json()
+    assert project["status"] == "completed"
+    assert project["translated_pages"] == 2
+
+
+def test_cleaner_and_typesetter_direct():
+    from services import image_cleaner, typesetter
+
+    work = Path(_TMP) / "direct"
+    work.mkdir(exist_ok=True)
+    img = Image.new("RGB", (800, 1000), "white")
+    draw = ImageDraw.Draw(img)
+    draw.ellipse([100, 100, 700, 400], outline="black", width=3)
+    draw.text((250, 220), "HELLO THERE FRIEND", fill="black")
+    src = work / "page.png"
+    img.save(src)
+    region = {
+        "id": "r1", "original_text": "HELLO THERE FRIEND",
+        "translation": "Namaste dost, kaise ho?",
+        "region_type": "dialogue",
+        "bbox": [300, 200, 700, 280], "bubble_bbox": [140, 120, 860, 380],
+        "polygon": [], "reading_order": 1, "confidence": 0.9,
+        "preserve_original": False, "needs_review": False,
+        "font_size_pct": 100, "bold": True, "italic": False,
+        "alignment": "center", "overflow": False,
+    }
+    tiny = dict(region)
+    tiny.update({"id": "r2", "translation": "Ye bahut lambi line hai jo chhoti si jagah me bilkul fit nahi hogi chahe kuch bhi kar lo dost",
+                 "bbox": [100, 600, 160, 640], "bubble_bbox": [100, 600, 165, 645]})
+    cleaned = image_cleaner.clean_image(src, work / "cleaned.png", [region])
+    # text area saaf hona chahiye (lagbhag safed)
+    crop = Image.open(cleaned).convert("L").crop((260, 210, 540, 270))
+    pixels = list(crop.getdata())
+    assert sum(pixels) / len(pixels) > 240
+    regions = typesetter.typeset_image(cleaned, work / "translated.png",
+                                       [dict(region), tiny], {"font_family": "DejaVu Sans",
+                                                              "text_color": "#111111",
+                                                              "alignment": "center",
+                                                              "font_size_pct": 100})
+    assert (work / "translated.png").exists()
+    assert regions[0]["overflow"] is False
+    assert regions[1]["overflow"] is True
+
+
+def test_exports():
+    pid = STATE["pid"]
+    resp = client.get(f"/api/projects/{pid}/export/pdf")
+    assert resp.status_code == 200
+    assert "chapter1_Hinglish.pdf" in resp.headers.get("content-disposition", "")
+    doc = fitz.open(stream=resp.content, filetype="pdf")
+    assert doc.page_count == 2
+    rect = doc.load_page(0).rect
+    assert abs(rect.width - PAGE_W) < 1 and abs(rect.height - PAGE_H) < 1
+    doc.close()
+
+    resp = client.get(f"/api/projects/{pid}/export/zip")
+    assert resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+        assert sorted(zf.namelist()) == ["page-001.png", "page-002.png"]
+
+    resp = client.get(f"/api/projects/{pid}/export/png/1")
+    assert resp.status_code == 200 and resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+    resp = client.get(f"/api/projects/{pid}/export/compare/1")
+    assert resp.status_code == 200
+    compare = Image.open(io.BytesIO(resp.content))
+    original = Image.open(io.BytesIO(
+        client.get(f"/api/projects/{pid}/pages/1/image/original").content))
+    assert compare.width == original.width * 2
+    assert compare.height == original.height
+
+
+def test_stats_and_delete():
+    stats = client.get("/api/stats").json()
+    assert stats["total_projects"] >= 1
+    assert stats["total_pages"] == 2
+    assert stats["translated_pages"] == 2
+    assert stats["completed_projects"] == 1
+    # key delete
+    data = client.delete("/api/keys/2").json()
+    assert data["slots"][1]["configured"] is False
+    # project delete
+    pid = STATE["pid"]
+    assert client.delete(f"/api/projects/{pid}").json() == {"ok": True}
+    assert client.get(f"/api/projects/{pid}").status_code == 404
+    assert not (Path(_TMP) / "projects" / pid).exists()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))
