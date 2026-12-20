@@ -93,8 +93,14 @@ hai ya nahi, manual review mode.
 - Sound-effect wale shabd (DHADAM, TING) default me original rehte hain.
 - Jo text pakka na padha jaye, wo region "review" me mark hota hai — editor me
   dekh kar theek kar lena.
-- Upload ki gayi PDF private rehti hai, sirf tumhare computer ke `storage/`
-  folder me. Project delete karne par uski files bhi delete ho jati hain.
+- Upload ki gayi PDF private rehti hai. Project delete karne par uski files
+  bhi delete ho jati hain.
+- **Key/setting/project hamesha save:** backend par `SUPABASE_URL` +
+  `SUPABASE_SERVICE_ROLE_KEY` + `MANGASUB_ENCRYPTION_SECRET` env ho to
+  Gemini key (encrypted), chuna model, setting aur project Supabase ki
+  `mangasub_kv` table + private `mangasub-files` bucket me save rehte hain —
+  Render restart/deploy/refresh ke baad bhi nahi mitte. Ye env na ho
+  (laptop) to sab local `storage/` folder me rehta hai, pehle jaisa.
 - Badi PDF page-by-page process hoti hai, beech me ruke to resume ho jata hai.
 
 ## Tests chalana
