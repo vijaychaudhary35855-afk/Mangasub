@@ -143,3 +143,41 @@ def validate_and_render(pdf_path: Path, pages_dir: Path, dpi: int):
     for page in pages:
         ensure_page_rendered(pdf_path, pages_dir, page["page"], dpi)
     return pages
+
+
+# ------------------------------------------------------- manhwa long strip
+def is_long_strip(width: int, height: int) -> bool:
+    """Lambe manhwa strip page ki pehchan: height/width ratio zyada.
+
+    Aam manga page ~1.4 ratio hota hai; 2.5 se upar aur height 2000px se
+    zyada ho to ek image me text bahut chhota pad jayega, tile karna padega.
+    """
+    if not width or not height:
+        return False
+    return height >= 2000 and (height / float(width)) >= 2.5
+
+
+def tile_ranges(height: int, tile_h: int = 1750, overlap: int = 350) -> list:
+    """[(y0, y1), ...] — 1500-2000px tile, 300-400px overlap.
+
+    Overlap isliye taaki tile kinare par kata bubble dusre tile me poora
+    dikhe; duplicate region baad me hata diye jate hain. Aakhiri tile
+    chhota na bane isliye uska start peeche khiska dete hain.
+    """
+    height = int(height)
+    tile_h = max(1500, min(2000, int(tile_h)))
+    overlap = max(300, min(400, int(overlap)))
+    if height <= tile_h:
+        return [(0, height)]
+    step = tile_h - overlap
+    ranges = []
+    y0 = 0
+    while y0 + tile_h < height:
+        ranges.append((y0, y0 + tile_h))
+        y0 += step
+    last = (max(0, height - tile_h), height)
+    if ranges and height - ranges[-1][0] <= tile_h + overlap:
+        ranges[-1] = last  # aakhiri tile lagbhag wahi hai, duplicate mat banao
+    elif not ranges or ranges[-1] != last:
+        ranges.append(last)
+    return ranges
