@@ -1,0 +1,36 @@
+MangaSub vision models — license note (README ke liye)
+======================================================
+Model app ke saath bandhe nahi hain; pehli baar istemal par
+HuggingFace se download hokar cache hote hain (storage/models ya
+/tmp/mangasub-models), SHA-256 mila kar hi chalte hain. Dono model
+band karne ka option hai (Preferences / env), tab purana OpenCV
+wala rasta chalta hai. GPL code/model istemal nahi hua.
+
+1) Bubble detector — Apache-2.0
+   Model: ogkalu/comic-text-and-bubble-detector
+          (RT-DETR-v2 fine-tune, manga/webtoon/comic bubble+text)
+   File:  detector-v4-s_int8.onnx (INT8 ONNX, 11,120,765 bytes)
+   Revision: 16e8a622f91fabc6b5b65c96d32d1183f8843546
+   SHA-256: 5fe9e4f576e49d4e7e8b0e029d6d3cdc252abd4694113e1cae120e62c931ea79
+   Source: https://huggingface.co/ogkalu/comic-text-and-bubble-detector
+   License: Apache License 2.0. Attribution: model ogkalu ka hai;
+   MangaSub use bina badle, sirf inference ke liye istemal karta hai.
+   Classes: bubble, text_bubble, text_free.
+
+2) Inpaint model — MIT
+   Model: MI-GAN (Picsart AI Research), 512px inpainting generator
+   File:  migan_pipeline_v2.onnx (28,079,181 bytes)
+   Source: https://huggingface.co/clickup/migan-onnx
+           (asal export andraniksargsyan/migan se, bina badle)
+   SHA-256: 6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b
+   License: MIT, Copyright (c) 2024 Picsart AI Research.
+   Credit: A. Sargsyan, S. Navasardyan, X. Xu, H. Shi —
+   "MI-GAN: A Simple Baseline for Image Inpainting on Mobile
+   Devices" (ICCV 2023). MangaSub model bina badle istemal karta hai.
+
+3) OCR boxes — RapidOCR (pehle se tha)
+   rapidocr-onnxruntime package ke saath aata hai, usi ke license
+   ke tahat. Detail package metadata me hai.
+
+Note: MI-GAN Places2 data par train hua tha; us data ke apne
+research terms hain. Model weights MIT me diye gaye hain.
