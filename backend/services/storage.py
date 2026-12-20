@@ -197,8 +197,24 @@ def _sanitize_settings(s: dict) -> dict:
         s["confidence_threshold"] = 0.7
     s["font_family"] = str(s.get("font_family") or "DejaVu Sans")
     s["text_color"] = str(s.get("text_color") or "#111111")
-    for k in ("preserve_sfx", "auto_translate", "manual_review"):
+    for k in ("preserve_sfx", "translate_sfx", "ocr_refine", "auto_translate",
+              "manual_review", "rate_pacing", "use_bubble_detector",
+              "use_inpaint_model"):
         s[k] = bool(s.get(k, DEFAULT_SETTINGS[k]))
+    try:
+        # 0 = auto; UI max 6 deta hai, usse zyada ek call me bharosa kam
+        s["pages_per_call"] = int(clamp(int(s.get("pages_per_call", 0)), 0, 6))
+    except Exception:
+        s["pages_per_call"] = 0
+    try:
+        # 1024 se neeche chhota text miss hota hai — neeche clamp pakka
+        s["gemini_image_px"] = int(clamp(int(s.get("gemini_image_px", 1280)), 1024, 2048))
+    except Exception:
+        s["gemini_image_px"] = 1280
+    try:
+        s["jpeg_quality"] = int(clamp(int(s.get("jpeg_quality", 80)), 50, 95))
+    except Exception:
+        s["jpeg_quality"] = 80
     return s
 
 
@@ -372,6 +388,7 @@ def list_project_ids():
 
 def delete_project_state(project_id: str) -> None:
     with _LOCK:
+        delete_glossary(project_id)
         if remote_enabled():
             _kv_delete(f"project:{project_id}")
             paths = [f"{project_id}/original.pdf"]
@@ -456,3 +473,184 @@ def ensure_project_files(project_id: str) -> None:
             local = pdir / sub / name
             if not local.exists():
                 _download_file(f"{project_id}/{sub}/{name}", local)
+
+
+# ------------------------------------------------- glossary + page cache
+# Dono Supabase kv (mangasub_kv) me rehte hain jab remote on ho, warna
+# local file. Key wala encrypted system isse bilkul alag hai, chhua nahi.
+_GLOSSARY_MAX = 200
+
+
+def _safe_id(value: str) -> str:
+    return "".join(c for c in str(value) if c.isalnum() or c in "-_") or "x"
+
+
+def normalize_glossary_entries(raw) -> list:
+    """Kisi bhi roop (text lines / list / map) ko [{source, target}] banao."""
+    pairs = []
+    if isinstance(raw, str):
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            for sep in ("=", "->", ":", "\t"):
+                if sep in line:
+                    src, _, tgt = line.partition(sep)
+                    pairs.append((src, tgt))
+                    break
+    elif isinstance(raw, dict):
+        # {"glossary": "..."} / {"entries": [...]} / seedha map
+        if "entries" in raw or "glossary" in raw or "text" in raw:
+            return normalize_glossary_entries(
+                raw.get("entries") if raw.get("entries") is not None
+                else raw.get("glossary", raw.get("text", "")))
+        pairs = list(raw.items())
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, dict):
+                src = (item.get("source") or item.get("original")
+                       or item.get("english") or item.get("from")
+                       or item.get("key") or "")
+                tgt = (item.get("target") or item.get("translation")
+                       or item.get("hinglish") or item.get("to")
+                       or item.get("value") or "")
+                pairs.append((src, tgt))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                pairs.append((item[0], item[1]))
+            elif isinstance(item, str):
+                pairs.extend((e["source"], e["target"])
+                             for e in normalize_glossary_entries(item))
+    entries, seen = [], set()
+    for src, tgt in pairs:
+        src = str(src or "").strip()[:120]
+        tgt = str(tgt or "").strip()[:200]
+        if not src or not tgt:
+            continue
+        key = src.lower()
+        if key in seen:  # pehla wala rakho, duplicate nahi
+            continue
+        seen.add(key)
+        entries.append({"source": src, "target": tgt, "translation": tgt})
+        if len(entries) >= _GLOSSARY_MAX:
+            break
+    return entries
+
+
+def glossary_text(entries) -> str:
+    return "\n".join(f"{e['source']} = {e['target']}"
+                     for e in normalize_glossary_entries(entries))
+
+
+def _glossary_path(project_id: str) -> Path:
+    return storage_root() / "glossary" / f"{_safe_id(project_id)}.json"
+
+
+def get_glossary(project_id: str) -> list:
+    with _LOCK:
+        if remote_enabled():
+            data = _kv_get(f"glossary:{project_id}")
+        else:
+            data = _read_json(_glossary_path(project_id), None)
+        if isinstance(data, dict):
+            data = data.get("entries", data)
+        return normalize_glossary_entries(data or [])
+
+
+def save_glossary(project_id: str, raw) -> list:
+    entries = normalize_glossary_entries(raw)
+    with _LOCK:
+        if remote_enabled():
+            _kv_set(f"glossary:{project_id}", {"entries": entries})
+        else:
+            _atomic_write_json(_glossary_path(project_id), {"entries": entries})
+    return entries
+
+
+def merge_glossary(project_id: str, raw) -> list:
+    """Naye naam jodo; pehle se hai to purana (user wala) hi rakho."""
+    with _LOCK:
+        current = get_glossary(project_id)
+        have = {e["source"].lower() for e in current}
+        merged = current + [e for e in normalize_glossary_entries(raw)
+                            if e["source"].lower() not in have]
+        return save_glossary(project_id, merged[:_GLOSSARY_MAX])
+
+
+def update_glossary_entry(project_id: str, source: str, target: str) -> list:
+    """Ek naam pakka badlo (region edit se). target khaali = entry hatao."""
+    source = str(source or "").strip()
+    target = str(target or "").strip()
+    if not source:
+        return get_glossary(project_id)
+    with _LOCK:
+        entries = [e for e in get_glossary(project_id)
+                   if e["source"].lower() != source.lower()]
+        if target:
+            entries.append({"source": source, "target": target,
+                            "translation": target})
+        return save_glossary(project_id, entries)
+
+
+def delete_glossary(project_id: str) -> None:
+    with _LOCK:
+        try:
+            if remote_enabled():
+                _kv_delete(f"glossary:{project_id}")
+        except Exception:
+            pass
+        try:
+            _glossary_path(project_id).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def page_cache_key(image_sha256: str, model: str, style: str) -> str:
+    """Cache pehchan: page image hash + model + style (prompt version sath)."""
+    raw = f"v2|{image_sha256}|{(model or '').strip().lower()}|{style or 'Natural'}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _cache_path(cache_key: str) -> Path:
+    return storage_root() / "page_cache" / f"{_safe_id(cache_key)}.json"
+
+
+def get_page_cache(cache_key: str):
+    """Taiyaar regions ki list, ya None (cache miss)."""
+    with _LOCK:
+        if remote_enabled():
+            data = _kv_get(f"pagecache:{cache_key}")
+        else:
+            data = _read_json(_cache_path(cache_key), None)
+        if isinstance(data, dict) and isinstance(data.get("regions"), list):
+            return data["regions"]
+        return None
+
+
+def set_page_cache(cache_key: str, regions: list, model: str = "",
+                   style: str = "") -> None:
+    value = {"regions": regions, "model": model, "style": style,
+             "created_at": now_iso()}
+    with _LOCK:
+        if remote_enabled():
+            _kv_set(f"pagecache:{cache_key}", value)
+        else:
+            _atomic_write_json(_cache_path(cache_key), value)
+
+
+def clear_page_cache() -> int:
+    """Saara page cache saaf karo. Kitni entry hati, wo ginti do."""
+    cleared = 0
+    with _LOCK:
+        if remote_enabled():
+            for key in _kv_keys("pagecache:"):
+                _kv_delete(key)
+                cleared += 1
+        folder = storage_root() / "page_cache"
+        if folder.exists():
+            for f in folder.glob("*.json"):
+                try:
+                    f.unlink()
+                    cleared += 1
+                except Exception:
+                    pass
+    return cleared
