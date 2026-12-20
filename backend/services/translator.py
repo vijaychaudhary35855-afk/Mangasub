@@ -7,12 +7,15 @@ to another key. Active key changes are manual only.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
+import re
 import time
 from pathlib import Path
 
 import httpx
+from PIL import Image
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -162,15 +165,32 @@ If there is no English text, return {{"regions": []}}."""
     return prompt
 
 
+def _gemini_image_b64(image_path: Path, max_px: int = 1600) -> str:
+    """Gemini ko halki JPEG bhejo: max 1600px, quality 85.
+
+    Poori 200dpi PNG ~2-3MB hoti hai; ye ~200-300KB reh jati hai, upload
+    aur OCR dono tez. Coordinates 0-1000 normalized hain, isliye chhoti
+    image se bubble ki jagah nahi badalti, aur 1600px par chhota text bhi
+    saaf padha jata hai.
+    """
+    with Image.open(image_path) as img:
+        img = img.convert("RGB")
+        if max(img.size) > max_px:
+            img.thumbnail((max_px, max_px), Image.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def ocr_translate_page(image_path: Path, api_key: str, model: str, settings: dict,
                        previous_context: str = "", glossary: str = "") -> list:
     """Send page image to Gemini, return raw region dicts."""
-    image_b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+    image_b64 = _gemini_image_b64(Path(image_path))
     payload = {
         "contents": [{
             "parts": [
                 {"text": build_page_prompt(settings, previous_context, glossary)},
-                {"inline_data": {"mime_type": "image/png", "data": image_b64}},
+                {"inline_data": {"mime_type": "image/jpeg", "data": image_b64}},
             ]
         }],
         "generationConfig": {
@@ -242,8 +262,49 @@ def list_models(api_key: str) -> list:
     for m in data.get("models", []):
         methods = m.get("supportedGenerationMethods") or []
         if "generateContent" in methods:
-            models.append({
-                "name": m.get("name", ""),
-                "display_name": m.get("displayName") or m.get("name", ""),
-            })
+            models.append(annotate_model(
+                m.get("name", ""), m.get("displayName") or m.get("name", "")))
+    # Recommended upar, paid sabse neeche
+    models.sort(key=lambda m: (m["rank"], m["name"]))
     return models
+
+
+def annotate_model(name: str, display_name: str = "") -> dict:
+    """Model par recommendation badge / paid nishaan lagao.
+
+    rank: 0 best, 1 sabse fast, 2 tez dimaag, 3 aam flash, 4 baki, 9 paid.
+    """
+    n = (name or "").lower().replace("models/", "")
+    badge, rank, paid = "", 4, False
+    if re.search(r"(^|[-_])(carbon|neon|pro|image)([-_0-9]|$)", n):
+        badge, rank, paid = "Paid", 9, True
+    elif "gemini-3.8-flash" in n and "lite" not in n:
+        badge, rank = "Best (quality+speed)", 0
+    elif "flash-lite" in n:
+        badge, rank = "Sabse fast, zyada page ke liye", 1
+    elif "gemini-4-hydrogen" in n or "hydrogen" in n:
+        badge, rank = "Sabse tez dimaag, slow ho sakta hai", 2
+    elif "flash" in n:
+        badge, rank = "Fast, achha balance", 3
+    return {
+        "name": name,
+        "display_name": display_name or name,
+        "badge": badge,
+        "paid": paid,
+        "recommended": rank <= 2,
+        "rank": rank,
+    }
+
+
+def recommended_model(models: list):
+    """Default chunav: 3.8-flash, warna flash-lite, warna pehla non-paid."""
+    for m in models or []:
+        if m.get("rank") == 0:
+            return m["name"]
+    for m in models or []:
+        if m.get("rank") == 1:
+            return m["name"]
+    for m in models or []:
+        if not m.get("paid"):
+            return m["name"]
+    return None
