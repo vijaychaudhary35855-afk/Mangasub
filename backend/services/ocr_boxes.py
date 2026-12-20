@@ -42,6 +42,14 @@ _RENDER_MIN_FREE_MB = 150.0
 def _enabled(settings: dict) -> bool:
     if os.environ.get("MANGASUB_RAPIDOCR", "1") == "0":
         return False
+    # Render free 512MB: RapidOCR engine (~290MB) + opencv/PIL/Gemini
+    # payload milkar instance restart kar deta hai (20 Dec live saboot:
+    # job ke 13s baad restart, fir har ~70s). Render par default band,
+    # Gemini box + panel_safe OpenCV fallback chalega. Chalu karna ho
+    # to env MANGASUB_RAPIDOCR=1 pakka set karo.
+    if (_runtime is not None and _runtime.is_render()
+            and os.environ.get("MANGASUB_RAPIDOCR") != "1"):
+        return False
     return bool((settings or {}).get("ocr_refine", True))
 
 
