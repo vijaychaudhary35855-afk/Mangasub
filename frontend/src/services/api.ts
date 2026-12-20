@@ -13,6 +13,36 @@ export interface Settings {
   ocr_refine: boolean
   auto_translate: boolean
   manual_review: boolean
+  // Nayi speed/quality settings (backend contract — naam pakke hain).
+  // Purana backend ye na bheje to undefined aayega, Preferences default lagata hai.
+  pages_per_call?: number // 0 = auto (app khud chune)
+  rate_pacing?: boolean // Gemini call ke beech thoda rukna (limit/429 kam)
+  gemini_image_px?: number // Gemini ko bheji jaane wali image ki chaudaai (default 1280)
+  jpeg_quality?: number // usi image ki JPEG quality (default 80)
+  use_bubble_detector?: boolean // bubble ki jagah pakki pehchanna
+  use_inpaint_model?: boolean // purana text model se saaf karna (bhaari ho sakta hai)
+}
+
+export const SETTINGS_DEFAULTS = {
+  pages_per_call: 0,
+  rate_pacing: true,
+  gemini_image_px: 1280,
+  jpeg_quality: 80,
+  use_bubble_detector: true,
+  use_inpaint_model: false,
+} as const
+
+/** Backend se aayi settings me nayi fields na hon to default bhar do. */
+export function withSettingsDefaults(s: Settings): Settings {
+  return {
+    ...s,
+    pages_per_call: s.pages_per_call ?? SETTINGS_DEFAULTS.pages_per_call,
+    rate_pacing: s.rate_pacing ?? SETTINGS_DEFAULTS.rate_pacing,
+    gemini_image_px: s.gemini_image_px ?? SETTINGS_DEFAULTS.gemini_image_px,
+    jpeg_quality: s.jpeg_quality ?? SETTINGS_DEFAULTS.jpeg_quality,
+    use_bubble_detector: s.use_bubble_detector ?? SETTINGS_DEFAULTS.use_bubble_detector,
+    use_inpaint_model: s.use_inpaint_model ?? SETTINGS_DEFAULTS.use_inpaint_model,
+  }
 }
 
 export interface KeySlot {
@@ -56,7 +86,13 @@ export interface PageInfo {
   error: string | null
   width: number | null
   height: number | null
+  // Backend bataye to page cache se aaya hai (dobara Gemini call nahi hui).
+  cached?: boolean
+  from_cache?: boolean
+  cache_hit?: boolean
 }
+
+export const pageFromCache = (p: PageInfo): boolean => !!(p.cached || p.from_cache || p.cache_hit)
 
 export interface Project {
   id: string
@@ -179,12 +215,46 @@ export const api = {
 
   getStats: () => request<Stats>('/api/stats'),
 
+  // Cache saaf karo (backend me na ho to saaf error aayega, Preferences dikhayega).
+  clearCache: () => request<{ ok?: boolean; cleared?: number; message?: string }>('/api/cache/clear', { method: 'POST' }),
+
+  // Glossary: naam/shabd ki pakki list, taaki har page par ek jaisa Hinglish aaye.
+  getGlossary: (id: string) => request<unknown>(`/api/projects/${encodeURIComponent(id)}/glossary`),
+  putGlossary: (id: string, glossary: string) =>
+    request<unknown>(`/api/projects/${encodeURIComponent(id)}/glossary`, jsonInit('PUT', { glossary })),
+
   imageUrl: (id: string, page: number, kind: 'original' | 'translated' | 'cleaned' | 'thumb', bust?: number) =>
     `/api/projects/${encodeURIComponent(id)}/pages/${page}/image/${kind}${bust ? `?t=${bust}` : ''}`,
   exportPdfUrl: (id: string) => `/api/projects/${encodeURIComponent(id)}/export/pdf`,
   exportZipUrl: (id: string) => `/api/projects/${encodeURIComponent(id)}/export/zip`,
   exportPngUrl: (id: string, page: number) => `/api/projects/${encodeURIComponent(id)}/export/png/${page}`,
   exportCompareUrl: (id: string, page: number) => `/api/projects/${encodeURIComponent(id)}/export/compare/${page}`,
+}
+
+/** Glossary backend se jis roop me bhi aaye, "English = Hinglish" line wala text bana do. */
+export function glossaryToText(data: unknown): string {
+  if (typeof data === 'string') return data
+  if (!data || typeof data !== 'object') return ''
+  const d = data as Record<string, unknown>
+  if (typeof d.glossary === 'string') return d.glossary
+  if (typeof d.text === 'string') return d.text
+  const entries = Array.isArray(d.entries) ? d.entries : Array.isArray(data) ? (data as unknown[]) : null
+  if (entries) {
+    return entries.map((e) => {
+      if (typeof e === 'string') return e
+      if (e && typeof e === 'object') {
+        const o = e as Record<string, unknown>
+        const from = o.source ?? o.original ?? o.english ?? o.from ?? o.key ?? ''
+        const to = o.target ?? o.translation ?? o.hinglish ?? o.to ?? o.value ?? ''
+        return from || to ? `${String(from)} = ${String(to)}` : ''
+      }
+      return ''
+    }).filter(Boolean).join('\n')
+  }
+  // Seedha map ho to: { "Kaido": "Kaido" }
+  const pairs = Object.entries(d).filter(([, v]) => typeof v === 'string')
+  if (pairs.length) return pairs.map(([k, v]) => `${k} = ${v as string}`).join('\n')
+  return ''
 }
 
 export function errMsg(e: unknown): string {
