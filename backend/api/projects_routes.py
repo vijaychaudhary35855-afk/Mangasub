@@ -82,7 +82,8 @@ async def create_project(file: UploadFile = File(...), dpi: Optional[int] = Form
                 if not chunk:
                     break
                 out.write(chunk)
-        pages = pdf_processor.validate_and_render(pdf_path, pdir / "pages", use_dpi)
+        # Sirf inspect — render background me hoga, upload turant jawab dega
+        pages = pdf_processor.inspect_pdf(pdf_path, use_dpi)
     except pdf_processor.PdfError as exc:
         shutil.rmtree(pdir, ignore_errors=True)
         raise HTTPException(status_code=400, detail=str(exc))
@@ -102,6 +103,7 @@ async def create_project(file: UploadFile = File(...), dpi: Optional[int] = Form
     }
     processing._refresh_counts(project)
     storage.save_project(project)
+    pdf_processor.render_all_background(pdf_path, pdir / "pages", len(pages), use_dpi)
     return _full(project)
 
 
@@ -207,13 +209,27 @@ def retranslate_region(project_id: str, page_no: int, region_id: str):
     return next(r for r in regions if r["id"] == region_id)
 
 
+def _ensure_original(project: dict, page_no: int) -> Path:
+    pdir = storage.project_dir(project["id"])
+    return pdf_processor.ensure_page_rendered(
+        pdir / "original.pdf", pdir / "pages", page_no, int(project.get("dpi") or 200))
+
+
 @router.get("/api/projects/{project_id}/pages/{page_no}/image/{kind}")
 def page_image(project_id: str, page_no: int, kind: str):
     project = _get_project_or_404(project_id)
     _get_page_or_404(project, page_no)
+    pdir = storage.project_dir(project_id)
+    if kind == "thumb":
+        path = pdf_processor.ensure_thumbnail(pdir / "original.pdf", pdir / "thumbs", page_no)
+        return FileResponse(path, media_type="image/jpeg",
+                            headers={"Cache-Control": "public, max-age=86400"})
     if kind not in ("original", "translated", "cleaned"):
-        raise HTTPException(status_code=404, detail="Image kind original/translated/cleaned hi hai.")
-    path = pdf_exporter.page_image_path(storage.project_dir(project_id), page_no, kind)
+        raise HTTPException(status_code=404, detail="Image kind original/translated/cleaned/thumb hi hai.")
+    if kind == "original":
+        path = _ensure_original(project, page_no)  # lazy render, background ka wait nahi
+    else:
+        path = pdf_exporter.page_image_path(pdir, page_no, kind)
     if not path.exists():
         raise HTTPException(
             status_code=404,
@@ -231,6 +247,8 @@ def _export_filename(project: dict, suffix: str) -> str:
 def export_pdf(project_id: str):
     project = _get_project_or_404(project_id)
     pdir = storage.project_dir(project_id)
+    for pg in project["pages"]:
+        _ensure_original(project, pg["page"])
     filename = _export_filename(project, "_Hinglish.pdf")
     out = pdir / "exports" / filename
     info = pdf_exporter.export_pdf(project, pdir, out)
@@ -250,6 +268,8 @@ def export_pdf(project_id: str):
 def export_zip(project_id: str):
     project = _get_project_or_404(project_id)
     pdir = storage.project_dir(project_id)
+    for pg in project["pages"]:
+        _ensure_original(project, pg["page"])
     filename = _export_filename(project, "_Hinglish.zip")
     out = pdir / "exports" / filename
     info = pdf_exporter.export_zip(project, pdir, out)
@@ -266,6 +286,7 @@ def export_png(project_id: str, page_no: int):
     project = _get_project_or_404(project_id)
     _get_page_or_404(project, page_no)
     pdir = storage.project_dir(project_id)
+    _ensure_original(project, page_no)
     path = pdf_exporter.best_page_image(pdir, page_no)
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"Page {page_no} ki image nahi mili.")
@@ -281,6 +302,7 @@ def export_compare(project_id: str, page_no: int):
     project = _get_project_or_404(project_id)
     _get_page_or_404(project, page_no)
     pdir = storage.project_dir(project_id)
+    _ensure_original(project, page_no)
     out = pdir / "exports" / f"compare-{page_no:03d}.png"
     pdf_exporter.export_compare(pdir, page_no, out)
     return FileResponse(out, media_type="image/png",
