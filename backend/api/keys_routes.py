@@ -62,4 +62,14 @@ def test_key(slot: int):
     if not models:
         return {"ok": False,
                 "error": "Key chal gayi lekin koi generateContent model nahi mila."}
-    return {"ok": True, "models": models}
+    # Model pehle se chuna nahi hai to best recommended khud set kar do
+    # (3.8-flash, warna flash-lite) — user baad me badal sakta hai.
+    current = next((s["model"] for s in storage.keys_public()["slots"]
+                    if s["slot"] == slot), None)
+    recommended = translator.recommended_model(models)
+    auto_set = None
+    if not current and recommended:
+        storage.set_model(slot, recommended)
+        auto_set = recommended
+    return {"ok": True, "models": models, "recommended": recommended,
+            "auto_set_model": auto_set}
