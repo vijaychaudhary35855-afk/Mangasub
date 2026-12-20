@@ -13,6 +13,8 @@ from pathlib import Path
 _TMP = tempfile.mkdtemp(prefix="mangasub-test-")
 os.environ["MANGASUB_STORAGE"] = _TMP
 os.environ["MANGASUB_RETRY_BASE"] = "0.01"
+for _v in ("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "MANGASUB_ENCRYPTION_SECRET"):
+    os.environ.pop(_v, None)
 
 BACKEND = Path(__file__).resolve().parents[1] / "backend"
 sys.path.insert(0, str(BACKEND))
@@ -76,7 +78,7 @@ def wait_project(pid, statuses, timeout=15):
 
 
 def test_health_and_settings_roundtrip():
-    assert client.get("/api/health").json() == {"ok": True}
+    assert client.get("/api/health").json() == {"ok": True, "storage": "local"}
     settings = client.get("/api/settings").json()
     for field in ("style", "font_family", "font_size_pct", "text_color", "alignment",
                   "dpi", "confidence_threshold", "preserve_sfx", "auto_translate",
@@ -377,3 +379,47 @@ def test_parallel_processing_and_quota_pause(monkeypatch):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_supabase_storage_encrypts_key_and_survives_restart(monkeypatch):
+    """Fake Supabase: key encrypted save ho, cache saaf (restart) ke baad bhi mile."""
+    from services import storage as st
+    db = {}
+    def fake_call(method, path, body=None, raw=None, content_type=None, extra_headers=None):
+        if path.startswith("/rest/v1/mangasub_kv"):
+            if method == "POST":
+                db[body["key"]] = body["value"]; return 201, {}
+            if method == "DELETE":
+                db.pop(path.split("key=eq.")[1], None); return 204, {}
+            if "key=like." in path:
+                return 200, [{"key": k} for k in db if k.startswith("project:")]
+            key = path.split("key=eq.")[1].split("&")[0]
+            return 200, ([{"value": db[key]}] if key in db else [])
+        return 404, {}
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-key")
+    monkeypatch.setenv("MANGASUB_ENCRYPTION_SECRET", "test-secret")
+    monkeypatch.setattr(st, "_remote_call", fake_call)
+    st._KV_CACHE.clear()
+    try:
+        st.set_key(2, "AIzaFAKEKEY1234567890abcd")
+        st.set_model(2, "gemini-3.8-flash")
+        saved = db["keys"]["slots"]["2"]
+        assert "api_key" not in saved and "AIzaFAKE" not in str(db)
+        assert saved["api_key_enc"]
+        st.save_settings({**st.get_settings(), "dpi": 250})
+        st.save_project({"id": "projtest1", "pages": []})
+        st._KV_CACHE.clear()  # restart jaisa: memory saaf, data DB me
+        pub = st.keys_public()
+        slot2 = pub["slots"][1]
+        assert slot2["configured"] and slot2["masked"].endswith("abcd")
+        assert slot2["model"] == "gemini-3.8-flash" and pub["active_slot"] == 2
+        assert st.get_key(2) == "AIzaFAKEKEY1234567890abcd"
+        assert st.get_settings()["dpi"] == 250
+        assert st.load_project("projtest1")["id"] == "projtest1"
+        assert "projtest1" in st.list_project_ids()
+        st.delete_key(2)
+        st._KV_CACHE.clear()
+        assert not st.keys_public()["slots"][1]["configured"]
+    finally:
+        st._KV_CACHE.clear()
