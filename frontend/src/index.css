@@ -1,0 +1,20 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #0b1020; color: #e5eaf6; font-family: Inter, ui-sans-system, system-ui, -apple-system, "Segoe UI", sans-serif; }
+button, input, select, textarea { font: inherit; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: #2b3a63; border-radius: 8px; }
+
+@layer components {
+  .card { @apply bg-panel border border-line rounded-2xl shadow-lg shadow-black/20; }
+  .btn { @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition disabled:opacity-50 disabled:cursor-not-allowed; }
+  .btn-primary { @apply btn bg-gradient-to-r from-violet-600 to-sky-500 text-white hover:brightness-110; }
+  .btn-ghost { @apply btn bg-panel2 border border-line text-slate-200 hover:border-violet-400; }
+  .btn-danger { @apply btn bg-red-500/15 border border-red-500/40 text-red-300 hover:bg-red-500/25; }
+  .input { @apply w-full rounded-xl bg-ink/70 border border-line px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-400; }
+  .label { @apply block text-xs font-semibold uppercase tracking-wide text-slate-400 mb-1; }
+}
