@@ -1,13 +1,13 @@
-"""Background processing: OCR -> clean -> typeset, pages parallel.
+"""Background processing: multi-page Gemini OCR -> clean -> typeset.
 
-- 3 page ek saath chalte hain (MANGASUB_CONCURRENCY se 1-4). Gemini call
-  hi sabse bada time hai, isliye serial ke muqable ~3x tez. Free limit ka
-  dhyaan: 3 se zyada parallel free RPM ko jaldi takra sakta hai.
-- Runs in a daemon thread; progress is written to state.json after each page.
-- Done pages are skipped on resume (reprocess forces a single page).
-- 429 quota / missing key / missing model: naye page shuru hona band,
-  job pause. We NEVER auto-switch to another API key.
-- Cancel flag stops new pages; chal raha Gemini call beech me nahi rukta.
+- Pehle 3 page priority: unke batch pehle khatam hote hain, fir baki page.
+- Ek Gemini call me kai page (Lite 2, Flash/Hydrogen 4, setting se badal
+  sakta hai); call ke beech rate pacing. Clean/typeset alag pool me chalta
+  hai, isliye taiyaar page turant done dikhta hai aur agla batch rukta nahi.
+- Page cache hit par Gemini call nahi hoti (force reprocess par cache bypass).
+- 429 quota / missing key / missing model: naye batch band, job pause,
+  ho gaye page done rehte hain, baki pending. Key auto-shift kabhi nahi.
+- Cancel flag naye batch rokta hai; chal raha Gemini call beech me nahi rukta.
 """
 from __future__ import annotations
 
@@ -92,19 +92,54 @@ def _refresh_counts(project: dict) -> None:
     }
 
 
-def process_one_page(project: dict, page_no: int, settings: dict) -> list:
-    """OCR + clean + typeset one page. Returns updated regions."""
+def priority_order(todo: list) -> list:
+    """Pehle 3 page pehle, fir baki — dono hisse page number ke order me."""
+    ordered = sorted(todo)
+    return ordered[:3] + ordered[3:]
+
+
+def _batch_chunks(todo: list, size: int) -> list:
+    """Batch ki list: pehle 3 page wale batch poore pehle, fir baki."""
+    size = max(1, int(size or 1))
+    ordered = priority_order(todo)
+    chunks = []
+    for phase in (ordered[:3], ordered[3:]):
+        for start in range(0, len(phase), size):
+            chunks.append(phase[start:start + size])
+    return chunks
+
+
+def _sample_original_colors(original, regions):
+    """Saaf hone se pehle original text ka rang region me rakho."""
+    try:
+        from PIL import Image
+        with Image.open(original) as img:
+            w, h = img.size
+            for r in regions:
+                if r.get("original_text_color") or r.get("preserve_original"):
+                    continue
+                bbox = (r.get("x", 0) / 1000 * w, r.get("y", 0) / 1000 * h,
+                        (r.get("x", 0) + r.get("width", 0)) / 1000 * w,
+                        (r.get("y", 0) + r.get("height", 0)) / 1000 * h)
+                color = typesetter.sample_text_color(img, bbox)
+                if color:
+                    r["original_text_color"] = color
+    except Exception:
+        pass
+    return regions
+
+
+def _finish_page(project: dict, page_no: int, original: Path, regions: list,
+                 settings: dict, pacer=None, on_pause=None) -> list:
+    """Clean + typeset (regions pehle se taiyaar). Overflow par ek baar
+    chhoti translation; wahan 429 aaye to page done rahega, job pause
+    on_pause se hoga — key shift nahi."""
     pdir = storage.project_dir(project["id"])
-    # Page background render se pehle chahiye ho to yahi render kar lo
-    original = pdf_processor.ensure_page_rendered(
-        pdir / "original.pdf", pdir / "pages", page_no,
-        int(project.get("dpi") or 200))
     cleaned = pdf_exporter.page_image_path(pdir, page_no, "cleaned")
     translated = pdf_exporter.page_image_path(pdir, page_no, "translated")
-    regions = manga_ocr.ocr_page(project, page_no, original, settings)
-    image_cleaner.clean_image(original, cleaned, regions)
+    regions = _sample_original_colors(original, regions)
+    image_cleaner.clean_image(original, cleaned, regions, settings)
     regions = typesetter.typeset_image(cleaned, translated, regions, settings)
-    # Bubble me fit na ho to ek baar chhoti translation mango, fir dobara likho
     overflow = [r for r in regions if r.get("overflow") and r.get("translation")]
     if overflow:
         try:
@@ -113,18 +148,35 @@ def process_one_page(project: dict, page_no: int, settings: dict) -> list:
             for r in overflow:
                 short = translator.shorten_text(
                     r["translation"], api_key, model, settings,
-                    max_chars=max(12, int(len(r["translation"]) * 0.65)))
+                    max_chars=max(12, int(len(r["translation"]) * 0.65)),
+                    pacer=pacer)
                 if short and short != r["translation"]:
                     r["translation"] = short
                     changed = True
             if changed:
                 regions = [normalize_region(r, i, settings)
                            for i, r in enumerate(regions)]
-                image_cleaner.clean_image(original, cleaned, regions)
+                image_cleaner.clean_image(original, cleaned, regions, settings)
                 regions = typesetter.typeset_image(cleaned, translated, regions, settings)
+        except (QuotaError, ConfigError) as exc:
+            if on_pause:
+                on_pause(str(exc))
         except Exception:
             pass  # chhota na mile to overflow warning ke saath waisa hi rahe
     return regions
+
+
+def process_one_page(project: dict, page_no: int, settings: dict,
+                     pacer=None, use_cache: bool = True) -> list:
+    """OCR + clean + typeset one page. Returns updated regions."""
+    pdir = storage.project_dir(project["id"])
+    original = pdf_processor.ensure_page_rendered(
+        pdir / "original.pdf", pdir / "pages", page_no,
+        int(project.get("dpi") or 200))
+    regions = manga_ocr.ocr_page(project, page_no, original, settings,
+                                 pacer=pacer, use_cache=use_cache)
+    return _finish_page(project, page_no, original, regions, settings,
+                        pacer=pacer)
 
 
 def retypeset_page(project: dict, page_no: int, regions: list, settings: dict) -> list:
@@ -147,7 +199,8 @@ def retypeset_page(project: dict, page_no: int, regions: list, settings: dict) -
         regions, ocr_boxes.detect_lines(original, settings))
     regions = panel_safe.refine_regions(original, regions, settings)
     regions = [normalize_region(r, i, settings) for i, r in enumerate(regions)]
-    image_cleaner.clean_image(original, cleaned, regions)
+    regions = _sample_original_colors(original, regions)
+    image_cleaner.clean_image(original, cleaned, regions, settings)
     regions = typesetter.typeset_image(cleaned, translated, regions, settings)
     return regions
 
@@ -166,75 +219,110 @@ def _run(project_id: str, pages, force: bool) -> None:
         # Context/glossary ke liye shuru wala snapshot: parallel me pichhla
         # page hamesha taiyaar nahi hota, ye uski keemat hai (speed ke badle).
         snapshot = project
+        pacer = manga_ocr.make_pacer(settings)
+        chunks = _batch_chunks(todo, manga_ocr.batch_size(settings))
 
         def begin(proj):
             proj["status"] = "processing"
             proj["error"] = None
         _update(project_id, begin)
 
-        stop = threading.Event()       # quota/config/cancel par naye page band
+        stop = threading.Event()       # quota/config/cancel par naye batch band
         pause_error = []
         pause_lock = threading.Lock()
+        snapshot_lock = threading.Lock()
 
-        def work(page_no):
-            if stop.is_set() or _cancelled(project_id):
-                return page_no, "skipped", None
-            def mark_processing(proj, n=page_no):
+        def note_pause(message):
+            with pause_lock:
+                if not pause_error:
+                    pause_error.append(message)
+            stop.set()
+
+        def set_page(page_no, **fields):
+            def mutator(proj, n=page_no):
                 for p in proj["pages"]:
                     if p["page"] == n:
-                        p["status"] = "processing"
-                        p["error"] = None
-            _update(project_id, mark_processing)
+                        p.update(fields)
+            _update(project_id, mutator)
+
+        def finish_work(page_no, original, regions, cached):
+            """Clean/typeset karke page turant done karo (status per page)."""
+            set_page(page_no, status="processing", stage="typeset")
             try:
-                regions = process_one_page(snapshot, page_no, settings)
-            except (QuotaError, ConfigError) as exc:
-                with pause_lock:
-                    if not pause_error:
-                        pause_error.append(str(exc))
-                stop.set()
-                return page_no, "pause", str(exc)
-            except GeminiError as exc:
-                return page_no, "failed", str(exc)
+                final = _finish_page(snapshot, page_no, original, regions,
+                                     settings, pacer=pacer,
+                                     on_pause=note_pause)
             except Exception as exc:
-                return page_no, "failed", f"Page process nahi hua: {exc}"
-            def mark_done(proj, n=page_no, regs=regions):
-                for p in proj["pages"]:
-                    if p["page"] == n:
+                set_page(page_no, status="failed", stage=None,
+                         error=f"Page process nahi hua: {exc}")
+                return
+            set_page(page_no, status="done", stage=None, regions=final,
+                     error=None, cached=bool(cached),
+                     from_cache=bool(cached), cache_hit=bool(cached))
+            # Agle batch ke context/history ke liye snapshot bhi taaza rakho
+            with snapshot_lock:
+                for p in snapshot.get("pages", []):
+                    if p["page"] == page_no:
+                        p["regions"] = final
                         p["status"] = "done"
-                        p["regions"] = regs
-                        p["error"] = None
-            _update(project_id, mark_done)
             try:
                 storage.sync_page_files(project_id, page_no)
             except Exception:
                 pass  # state save ho gaya; file sync agli baar ho jayega
-            return page_no, "done", None
 
-        if todo:
-            with ThreadPoolExecutor(max_workers=_concurrency(),
-                                    thread_name_prefix="mangasub-page") as pool:
-                futures = [pool.submit(work, n) for n in todo]
-                for fut in as_completed(futures):
-                    page_no, outcome, msg = fut.result()
-                    if outcome in ("failed", "pause"):
-                        def mark_failed(proj, n=page_no, m=msg):
-                            for p in proj["pages"]:
-                                if p["page"] == n and p["status"] != "done":
-                                    p["status"] = "failed"
-                                    p["error"] = m
-                        _update(project_id, mark_failed)
-                    elif outcome == "skipped":
-                        def mark_pending(proj, n=page_no):
-                            for p in proj["pages"]:
-                                if p["page"] == n and p["status"] == "processing":
-                                    p["status"] = "pending"
-                        _update(project_id, mark_pending)
+        pdir = storage.project_dir(project_id)
+        with ThreadPoolExecutor(max_workers=_concurrency(),
+                                thread_name_prefix="mangasub-finish") as pool:
+            futures = []
+            for chunk in chunks:
+                if stop.is_set() or _cancelled(project_id):
+                    break
+                rendered = []
+                for page_no in chunk:
+                    set_page(page_no, status="processing", stage="ocr",
+                             error=None, cached=False, from_cache=False,
+                             cache_hit=False)
+                    try:
+                        original = pdf_processor.ensure_page_rendered(
+                            pdir / "original.pdf", pdir / "pages", page_no,
+                            int(snapshot.get("dpi") or 200))
+                        rendered.append((page_no, original))
+                    except Exception as exc:
+                        set_page(page_no, status="failed", stage=None,
+                                 error=f"Page render nahi hua: {exc}")
+                if not rendered:
+                    continue
+                result = manga_ocr.ocr_pages_batch(
+                    snapshot, rendered, settings, pacer=pacer,
+                    use_cache=not force)
+                for page_no, original in rendered:
+                    if page_no in result["regions"]:
+                        futures.append(pool.submit(
+                            finish_work, page_no, original,
+                            result["regions"][page_no],
+                            result["cached"].get(page_no, False)))
+                    elif page_no in result["errors"]:
+                        set_page(page_no, status="failed", stage=None,
+                                 error=result["errors"][page_no])
+                    elif result["pause_error"]:
+                        # Limit/config se ruka: error saaf dikhe, resume par
+                        # ye page fir chalega (done hi skip hota hai)
+                        set_page(page_no, status="failed", stage=None,
+                                 error=result["pause_error"])
+                    else:
+                        set_page(page_no, status="pending", stage=None)
+                if result["pause_error"]:
+                    note_pause(result["pause_error"])
+                    break
+            for fut in as_completed(futures):
+                fut.result()  # finish_work apna error khud page par likhta hai
 
         def finish(proj):
             # jo page shuru hi nahi hue wo pending rahein (resume ke liye)
             for p in proj["pages"]:
                 if p["status"] == "processing":
                     p["status"] = "pending"
+                    p["stage"] = None
             if _cancelled(project_id):
                 proj["status"] = "cancelled"
                 return
