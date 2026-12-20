@@ -126,6 +126,7 @@ def _run(project_id: str, pages, force: bool) -> None:
         project = storage.load_project(project_id)
         if project is None:
             return
+        storage.ensure_project_files(project_id)
         settings = storage.get_settings()
         all_pages = [p["page"] for p in project["pages"]]
         selected = [p for p in (pages or all_pages) if p in all_pages]
@@ -172,6 +173,10 @@ def _run(project_id: str, pages, force: bool) -> None:
                         p["regions"] = regs
                         p["error"] = None
             _update(project_id, mark_done)
+            try:
+                storage.sync_page_files(project_id, page_no)
+            except Exception:
+                pass  # state save ho gaya; file sync agli baar ho jayega
             return page_no, "done", None
 
         if todo:
