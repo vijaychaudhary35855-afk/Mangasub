@@ -423,3 +423,77 @@ def test_supabase_storage_encrypts_key_and_survives_restart(monkeypatch):
         assert not st.keys_public()["slots"][1]["configured"]
     finally:
         st._KV_CACHE.clear()
+
+
+def test_panel_safe_loose_gemini_box_does_not_ruin_panel():
+    """Gemini ka bada bubble_box aaye to bhi panel/bubble border bache."""
+    import numpy as np
+    from PIL import ImageFont
+    from models.schemas import normalize_region
+    from services import image_cleaner, ocr_boxes, panel_safe, typesetter
+
+    work = Path(_TMP) / "panel-safe"
+    work.mkdir(exist_ok=True)
+    img = Image.new("RGB", (1200, 1700), (245, 245, 245))
+    d = ImageDraw.Draw(img)
+    bold = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 44)
+    d.rectangle([40, 40, 1160, 820], outline=(0, 0, 0), width=6)      # panel
+    for y in range(70, 800, 26):                                        # screentone
+        for x in range(70, 1140, 26):
+            d.ellipse([x, y, x + 5, y + 5], fill=(190, 190, 190))
+    d.ellipse([700, 300, 1000, 600], outline=(0, 0, 0), width=5, fill=(255, 255, 255))
+    d.ellipse([780, 430, 810, 460], fill=(0, 0, 0))                    # aankh
+    d.ellipse([90, 90, 620, 360], outline=(0, 0, 0), width=5, fill=(255, 255, 255))
+    d.text((355, 165), "What are you", font=bold, fill=(0, 0, 0), anchor="mm")
+    d.text((355, 225), "doing here?!", font=bold, fill=(0, 0, 0), anchor="mm")
+    src = work / "page.png"
+    img.save(src)
+    settings = {"preserve_sfx": True, "translate_sfx": False, "ocr_refine": True}
+    # Gemini jaise loose box: bubble poore panel jitna
+    raw = {"id": "r1", "original_text": "What are you doing here?!",
+           "translation": "Tum yahan kya kar rahe ho?!", "region_type": "dialogue",
+           "bbox": [110, 70, 500, 160], "bubble_bbox": [60, 40, 560, 300],
+           "reading_order": 1, "confidence": 0.95, "bold": True}
+    region = normalize_region(raw, 0, settings)
+    fake_lines = [
+        {"text": "What are you", "score": 0.99, "bbox": [156, 83, 438, 114]},
+        {"text": "doing here?!", "score": 1.0, "bbox": [163, 116, 430, 149]},
+    ]
+    regions = ocr_boxes.match_regions([region], fake_lines)
+    assert regions[0]["bbox"][0] > 140  # box tight ho gaya
+    assert regions[0]["line_height"] > 20
+    regions = panel_safe.refine_regions(src, regions, settings)
+    regions = [normalize_region(r, 0, settings) for r in regions]
+    bubble = regions[0]["bubble_bbox"]
+    assert bubble[2] < 540 and bubble[3] < 230  # asal oval, panel nahi
+    assert regions[0]["bubble_shape"] == "ellipse"
+    cleaned = image_cleaner.clean_image(src, work / "cleaned.png", regions)
+    out = typesetter.typeset_image(cleaned, work / "translated.png", regions,
+                                   {"font_family": "DejaVu Sans", "text_color": "#111111",
+                                    "alignment": "center", "font_size_pct": 100})
+    before = np.asarray(Image.open(src).convert("L"))
+    after = np.asarray(Image.open(work / "translated.png").convert("L"))
+    # panel border aur aankh bilkul waisi ki waisi
+    assert (before[40:47, 40:1160] == after[40:47, 40:1160]).all()
+    assert (before[430:461, 780:811] == after[430:461, 780:811]).all()
+    # bubble border bacha (upar wala hissa kaala hi hai)
+    assert after[90:96, 340:370].min() < 60
+    # naya text bubble ke bahar nahi gaya (bubble ke neeche screentone waisa)
+    assert (before[420:500, 150:550] == after[420:500, 150:550]).all()
+    assert out[0]["overflow"] is False
+    # prompt wala JSON format
+    assert out[0]["translated_text"] and out[0]["type"] == "speech_bubble"
+    assert out[0]["width"] > 0 and out[0]["height"] > 0
+
+
+def test_sfx_translate_setting_and_schema_aliases():
+    from models.schemas import normalize_region
+    raw = {"id": 1, "original_text": "BOOM!", "translated_text": "DHADAM!",
+           "x": 100, "y": 200, "width": 180, "height": 60,
+           "type": "sfx", "reading_order": 1, "confidence": 0.96}
+    kept = normalize_region(raw, 0, {"preserve_sfx": True, "translate_sfx": False})
+    assert kept["preserve_original"] is True
+    assert kept["bbox"] == [100, 200, 280, 260]
+    assert kept["translation"] == "DHADAM!"
+    changed = normalize_region(raw, 0, {"preserve_sfx": True, "translate_sfx": True})
+    assert changed["preserve_original"] is False
