@@ -197,6 +197,17 @@ def make_session(path: Path):
 def enabled(settings: dict | None) -> bool:
     if os.environ.get("MANGASUB_BUBBLE_DETECTOR", "1") == "0":
         return False
+    # Render free 512MB par ONNX model + opencv/PIL instance restart
+    # kar deta hai (20 Dec live saboot). Render par default band,
+    # panel_safe OpenCV contour fallback chalega. Chalu karna ho to
+    # env MANGASUB_BUBBLE_DETECTOR=1 pakka set karo.
+    try:
+        from services import runtime_guard as _rg
+    except ImportError:
+        _rg = None
+    if (_rg is not None and _rg.is_render()
+            and os.environ.get("MANGASUB_BUBBLE_DETECTOR") != "1"):
+        return False
     return bool((settings or {}).get("use_bubble_detector", True))
 
 
