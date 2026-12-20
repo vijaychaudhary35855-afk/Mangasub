@@ -82,6 +82,8 @@ export interface Region {
 export interface PageInfo {
   page: number
   status: string
+  // Processing ke dauraan backend stage batata hai: 'ocr' | 'typeset' | null
+  stage?: string | null
   regions: Region[]
   error: string | null
   width: number | null
@@ -101,6 +103,13 @@ export interface Project {
   status: string
   pages?: PageInfo[]
   created_at?: string
+  // Aakhri baar backend ne project kab save kiya — atka job pakadne ke liye.
+  updated_at?: string | null
+  error?: string | null
+  done_pages?: number
+  pending_pages?: number
+  failed_pages?: number
+  progress?: { done: number; total: number; percent: number }
 }
 
 export interface Stats {
@@ -134,11 +143,15 @@ async function parseError(res: Response): Promise<string> {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, opts?: { retry?: boolean }): Promise<T> {
   const method = (init?.method || 'GET').toUpperCase()
   // GET dobara try kar sakte hain: backend jaagte waqt 502 aaye to
   // ~1 minute tak khud try karo, user ko error mat dikhao.
-  const attempts = method === 'GET' ? 12 : 1
+  // retry:true wale POST bhi aise hi hain (process/resume/cancel dobara
+  // bhejne se nuksaan nahi — chal raha ho to backend wahi haal lauta deta hai),
+  // isliye server restart ke baad Resume dabane par jaagte backend ka
+  // intezaar khud ho jata hai, user ko baar-baar dabana nahi padta.
+  const attempts = method === 'GET' || opts?.retry ? 12 : 1
   let res: Response | null = null
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0) await sleep(4000)
@@ -204,8 +217,8 @@ export const api = {
   getProject: (id: string) => request<Project>(`/api/projects/${encodeURIComponent(id)}`),
   deleteProject: (id: string) => request<unknown>(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   processProject: (id: string, pages: number[] | null) =>
-    request<unknown>(`/api/projects/${encodeURIComponent(id)}/process`, jsonInit('POST', { pages })),
-  cancelProject: (id: string) => request<unknown>(`/api/projects/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+    request<unknown>(`/api/projects/${encodeURIComponent(id)}/process`, jsonInit('POST', { pages }), { retry: true }),
+  cancelProject: (id: string) => request<unknown>(`/api/projects/${encodeURIComponent(id)}/cancel`, { method: 'POST' }, { retry: true }),
   reprocessPage: (id: string, page: number) =>
     request<unknown>(`/api/projects/${encodeURIComponent(id)}/pages/${page}/reprocess`, { method: 'POST' }),
   putRegions: (id: string, page: number, regions: Region[]) =>
