@@ -2,13 +2,14 @@ import { useEffect, useState } from 'react'
 import { api, errMsg, type KeySlot, type ModelInfo } from '../services/api'
 import { ErrorBox, Loading, OkBox, PageTitle } from '../components/ui'
 
-// Backend badge na de to naam se andaza (purana backend ho tab ke liye)
+// Backend jo badge bheje, wahi dikhao. Badge na aaye (purana backend) tabhi
+// naam se andaza lagao: Flash-Lite = roz ka best, 3.8 Flash = quality/mushkil page.
 function badgeOf(m: ModelInfo): string {
   if (m.badge) return m.badge
   const n = m.name.toLowerCase()
   if (/(^|[-_])(carbon|neon|pro|image)([-_0-9]|$)/.test(n)) return 'Paid'
-  if (n.includes('gemini-3.8-flash') && !n.includes('lite')) return 'Best (quality+speed)'
-  if (n.includes('flash-lite')) return 'Sabse fast, zyada page ke liye'
+  if (n.includes('flash-lite')) return 'Roz ka best — tez, zyada page ke liye'
+  if (n.includes('gemini-3.8-flash')) return 'Quality — mushkil page ke liye'
   if (n.includes('hydrogen')) return 'Sabse tez dimaag, slow ho sakta hai'
   if (n.includes('flash')) return 'Fast, achha balance'
   return ''
@@ -91,8 +92,8 @@ export default function ApiSettings() {
                         if (r.ok) {
                           setModels({ ...models, [s.slot]: r.models })
                           setOk(r.auto_set_model
-                            ? `Slot ${s.slot} test pass — ${r.models.length} models mile. Best model khud set kar diya: ${r.auto_set_model}. Chaaho to neeche se badal lo.`
-                            : `Slot ${s.slot} test pass — ${r.models.length} models mile. Neeche se model chuno, upar wale recommended hain.`)
+                            ? `Slot ${s.slot} test pass — ${r.models.length} models mile. Model khud set kar diya: ${r.auto_set_model}. Roz ke kaam ke liye Flash-Lite best hai, mushkil page ke liye 3.8 Flash — chaaho to neeche se badal lo.`
+                            : `Slot ${s.slot} test pass — ${r.models.length} models mile. Neeche se model chuno: roz ke kaam ke liye Flash-Lite, mushkil page ke liye 3.8 Flash.`)
                           await load()
                         }
                         else setError(`Slot ${s.slot} test fail: ${r.error}`)
@@ -126,7 +127,7 @@ export default function ApiSettings() {
                           </option>
                         ))}
                       </select>
-                      <p className="text-xs text-slate-400">Paid likha model free key par nahi chalega. Zyada page ek saath karne hon to flash-lite sabse fast rahega, quality ke liye 3.8-flash best hai.</p>
+                      <p className="text-xs text-slate-400">Salah: <b>Flash-Lite roz ka best hai</b> — tez chalta hai, zyada page ek saath ho jate hain. <b>3.8 Flash quality ke liye hai</b> — mushkil page (chhota text, ghana dialogue) par use karo, ye thoda slow pad sakta hai. Paid likha model free key par nahi chalega.</p>
                     </div>
                   )}
                 </div>
