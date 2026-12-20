@@ -15,6 +15,7 @@ export default function Translate({ projectId, setProjectId, openEditor }: {
   const [error, setError] = useState('')
   const [ok, setOk] = useState('')
   const [uploading, setUploading] = useState(false)
+  const [uploadPct, setUploadPct] = useState<number | null>(null)
   const [acting, setActing] = useState(false)
   const [drag, setDrag] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -53,12 +54,12 @@ export default function Translate({ projectId, setProjectId, openEditor }: {
     if (file.size === 0) { setError('File khaali hai (0 byte). Dusri PDF chuno.'); return }
     setUploading(true)
     try {
-      const p = await api.uploadProject(file)
+      const p = await api.uploadProject(file, (pct) => setUploadPct(pct))
       setOk(`Project ban gaya: ${p.name} (${p.total_pages} pages)`)
       setProjectId(p.id)
       if (!p.pages) await load(p.id); else setProject(p)
     } catch (e) { setError(errMsg(e)) }
-    finally { setUploading(false); if (fileRef.current) fileRef.current.value = '' }
+    finally { setUploading(false); setUploadPct(null); if (fileRef.current) fileRef.current.value = '' }
   }
 
   async function act(fn: () => Promise<unknown>, success: string) {
@@ -90,7 +91,7 @@ export default function Translate({ projectId, setProjectId, openEditor }: {
           <input ref={fileRef} type="file" accept="application/pdf,.pdf" className="hidden"
             onChange={(e) => void handleFile(e.target.files?.[0])} />
           <button className="btn-primary mt-4" disabled={uploading} onClick={() => fileRef.current?.click()}>
-            {uploading ? 'Upload ho raha hai…' : 'PDF Upload Karo'}
+            {uploading ? (uploadPct !== null && uploadPct < 100 ? `PDF ja raha hai… ${uploadPct}%` : 'PDF mil gaya, pages taiyaar ho rahe hain…') : 'PDF Upload Karo'}
           </button>
         </div>
 
@@ -143,7 +144,7 @@ export default function Translate({ projectId, setProjectId, openEditor }: {
                   {pages.map((p) => (
                     <div key={p.page} className={`card overflow-hidden ${selected.has(p.page) ? '!border-violet-400' : ''}`}>
                       <button className="block w-full" onClick={() => openEditor(project.id, p.page)} title="Editor kholo">
-                        <img src={api.imageUrl(project.id, p.page, 'original')} alt={`Page ${p.page}`}
+                        <img src={api.imageUrl(project.id, p.page, 'thumb')} alt={`Page ${p.page}`}
                           className="w-full h-44 object-contain bg-black/40" loading="lazy" />
                       </button>
                       <div className="p-3 space-y-2">
