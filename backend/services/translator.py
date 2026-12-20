@@ -141,7 +141,8 @@ def _extract_text(data: dict) -> str:
 
 def build_page_prompt(settings: dict, previous_context: str = "", glossary: str = "") -> str:
     style = STYLE_GUIDE.get(settings.get("style", "Natural"), STYLE_GUIDE["Natural"])
-    preserve_sfx = settings.get("preserve_sfx", True)
+    translate_sfx = bool(settings.get("translate_sfx", False))
+    preserve_sfx = settings.get("preserve_sfx", True) and not translate_sfx
     prompt = f"""You are a manga OCR + translation engine. Look at this manga page image.
 
 Task:
@@ -149,7 +150,7 @@ Task:
 2. For each region give its bounding box in normalized 0-1000 coordinates for the whole page: [x1, y1, x2, y2] where (0,0) is top-left and (1000,1000) is bottom-right. bbox should tightly cover the text itself. bubble_bbox should cover the whole speech bubble / box interior where translated text can be placed (same or larger than bbox).
 3. Transcribe the English text exactly in original_text.
 4. Translate it to Hinglish written in Roman script only (never Devanagari). Style: {style}. Keep character names as-is. Keep the emotion and length roughly similar to the original.
-5. Sound effects (SFX like BOOM, BAM, CRASH): region_type "sfx", preserve_original {"true" if preserve_sfx else "false"}, translation = original_text.
+5. ENGLISH sound effects (SFX like BOOM, BAM, CRASH): region_type "sfx", preserve_original {"true" if preserve_sfx else "false"}, translation = {"original_text" if preserve_sfx else "Hinglish SFX (BOOM -> DHADAM, BAM -> DHAM, CRASH -> TADAK), utna hi chhota"}. Japanese text/SFX/signs ko bilkul haath mat lagao — unhe region me shamil hi mat karo.
 6. region_type is one of: dialogue, thought, narration, sfx, sign, other.
 7. reading_order: manga reading order (right-to-left, top-to-bottom), starting at 1.
 8. confidence: 0.0-1.0, how sure you are about the transcription and box.
@@ -240,6 +241,22 @@ def retranslate_text(original_text: str, api_key: str, model: str, settings: dic
     if not text:
         raise GeminiError("Gemini ne khaali translation diya.")
     return text
+
+
+def shorten_text(translation: str, api_key: str, model: str, settings: dict,
+                 max_chars: int) -> str:
+    """Bubble me fit na ho to wahi baat chhote shabdon me (ek hi koshish)."""
+    style = STYLE_GUIDE.get(settings.get("style", "Natural"), STYLE_GUIDE["Natural"])
+    prompt = (
+        "Is Hinglish manga dialogue ko aur chhota karo, matlab wahi rahe, "
+        f"Roman script hi rakho, style: {style}. Zyada se zyada {max_chars} "
+        "akshar. Sirf chhota version likho, aur kuch nahi.\n"
+        f"Text: {translation}")
+    payload = {"contents": [{"parts": [{"text": prompt}]}],
+               "generationConfig": {"temperature": 0.3}}
+    data = _post_generate(api_key, model, payload)
+    text = _extract_text(data).strip().strip('"')
+    return text or translation
 
 
 def list_models(api_key: str) -> list:
