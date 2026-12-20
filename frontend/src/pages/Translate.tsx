@@ -1,0 +1,174 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { api, errMsg, type Project } from '../services/api'
+import { ErrorBox, Loading, OkBox, PageTitle, StatusBadge } from '../components/ui'
+
+const isBusy = (s?: string) => ['working', 'processing', 'running', 'queued'].includes((s || '').toLowerCase())
+
+export default function Translate({ projectId, setProjectId, openEditor }: {
+  projectId: string | null
+  setProjectId: (id: string | null) => void
+  openEditor: (id: string, page: number) => void
+}) {
+  const [project, setProject] = useState<Project | null>(null)
+  const [selected, setSelected] = useState<Set<number>>(new Set())
+  const [exportPage, setExportPage] = useState(1)
+  const [error, setError] = useState('')
+  const [ok, setOk] = useState('')
+  const [uploading, setUploading] = useState(false)
+  const [acting, setActing] = useState(false)
+  const [drag, setDrag] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const fileRef = useRef<HTMLInputElement>(null)
+
+  const load = useCallback(async (id: string, quiet = false) => {
+    if (!quiet) setLoading(true)
+    try {
+      const p = await api.getProject(id)
+      setProject(p)
+      if (!quiet) setError('')
+      return p
+    } catch (e) { if (!quiet) setError(errMsg(e)); return null }
+    finally { if (!quiet) setLoading(false) }
+  }, [])
+
+  useEffect(() => {
+    if (projectId) { setSelected(new Set()); void load(projectId) }
+    else setProject(null)
+  }, [projectId, load])
+
+  const busy = !!project && (isBusy(project.status) || (project.pages ?? []).some((p) => isBusy(p.status)))
+
+  useEffect(() => {
+    if (!projectId || !busy) return
+    const t = setInterval(() => { void load(projectId, true) }, 2000)
+    return () => clearInterval(t)
+  }, [projectId, busy, load])
+
+  async function handleFile(file: File | undefined) {
+    setError(''); setOk('')
+    if (!file) return
+    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      setError('Sirf PDF file chalegi. Sahi PDF chuno.'); return
+    }
+    if (file.size === 0) { setError('File khaali hai (0 byte). Dusri PDF chuno.'); return }
+    setUploading(true)
+    try {
+      const p = await api.uploadProject(file)
+      setOk(`Project ban gaya: ${p.name} (${p.total_pages} pages)`)
+      setProjectId(p.id)
+      if (!p.pages) await load(p.id); else setProject(p)
+    } catch (e) { setError(errMsg(e)) }
+    finally { setUploading(false); if (fileRef.current) fileRef.current.value = '' }
+  }
+
+  async function act(fn: () => Promise<unknown>, success: string) {
+    if (!project) return
+    setError(''); setOk(''); setActing(true)
+    try { await fn(); setOk(success); await load(project.id, true) }
+    catch (e) { setError(errMsg(e)) }
+    finally { setActing(false) }
+  }
+
+  const pages = project?.pages ?? []
+  const done = pages.filter((p) => ['done', 'completed', 'translated'].includes(p.status.toLowerCase())).length
+  const toggle = (n: number) => setSelected((prev) => { const s = new Set(prev); if (s.has(n)) s.delete(n); else s.add(n); return s })
+
+  return (
+    <div>
+      <PageTitle title="Translate Manga" sub="PDF upload karo, pages chuno, Hinglish process shuru karo" />
+      <div className="space-y-4">
+        <ErrorBox message={error} /><OkBox message={ok} />
+
+        <div
+          className={`card p-6 text-center border-dashed ${drag ? '!border-violet-400 bg-violet-500/10' : ''}`}
+          onDragOver={(e) => { e.preventDefault(); setDrag(true) }}
+          onDragLeave={() => setDrag(false)}
+          onDrop={(e) => { e.preventDefault(); setDrag(false); void handleFile(e.dataTransfer.files?.[0]) }}
+        >
+          <p className="font-semibold">PDF yahan drag karke chhodo</p>
+          <p className="text-sm text-slate-400 mt-1">ya button se chuno — sirf .pdf file chalegi</p>
+          <input ref={fileRef} type="file" accept="application/pdf,.pdf" className="hidden"
+            onChange={(e) => void handleFile(e.target.files?.[0])} />
+          <button className="btn-primary mt-4" disabled={uploading} onClick={() => fileRef.current?.click()}>
+            {uploading ? 'Upload ho raha hai…' : 'PDF Upload Karo'}
+          </button>
+        </div>
+
+        {loading && <Loading text="Project load ho raha hai…" />}
+
+        {project && !loading && (
+          <>
+            <div className="card p-5">
+              <div className="flex flex-wrap items-center gap-3">
+                <h2 className="font-bold break-all">{project.name}</h2>
+                <StatusBadge status={project.status} />
+                <span className="text-sm text-slate-400">{done}/{project.total_pages} pages done</span>
+                {busy && <span className="text-sm text-sky-300">Process chal raha hai — har 2 second me update…</span>}
+              </div>
+              <div className="mt-3 h-2 rounded-full bg-ink overflow-hidden">
+                <div className="h-full bg-gradient-to-r from-violet-500 to-sky-400 transition-all"
+                  style={{ width: `${project.total_pages ? (done / project.total_pages) * 100 : 0}%` }} />
+              </div>
+              <div className="flex flex-wrap gap-2 mt-4">
+                <button className="btn-ghost" onClick={() => setSelected(new Set(pages.map((p) => p.page)))}>Saare Pages Chuno</button>
+                <button className="btn-ghost" onClick={() => setSelected(new Set())}>Selection Saaf Karo</button>
+                <button className="btn-primary" disabled={acting || busy}
+                  onClick={() => void act(() => api.processProject(project.id, selected.size ? [...selected].sort((a, b) => a - b) : null),
+                    selected.size ? `${selected.size} page ka process shuru ho gaya.` : 'Saare pages ka process shuru ho gaya.')}>
+                  {selected.size ? `Process Shuru Karo (${selected.size} pages)` : 'Process Shuru Karo (Saare Pages)'}
+                </button>
+                <button className="btn-danger" disabled={acting || !busy}
+                  onClick={() => void act(() => api.cancelProject(project.id), 'Cancel bhej diya gaya.')}>Cancel Karo</button>
+                <button className="btn-ghost" onClick={() => void load(project.id)}>Refresh</button>
+              </div>
+              <p className="text-xs text-slate-400 mt-2">Koi page select nahi kiya to saare pages process honge. Specific pages ke liye neeche checkbox lagao.</p>
+
+              <div className="flex flex-wrap items-end gap-2 mt-5 border-t border-line pt-4">
+                <span className="font-semibold text-sm mr-1">Export:</span>
+                <a className="btn-ghost" href={api.exportPdfUrl(project.id)}>PDF Download</a>
+                <a className="btn-ghost" href={api.exportZipUrl(project.id)}>ZIP Download</a>
+                <label className="text-sm">Page
+                  <input type="number" min={1} max={project.total_pages} value={exportPage}
+                    onChange={(e) => setExportPage(Math.max(1, Number(e.target.value) || 1))}
+                    className="input !w-20 ml-2 inline-block" />
+                </label>
+                <a className="btn-ghost" href={api.exportPngUrl(project.id, exportPage)}>PNG (Page {exportPage})</a>
+                <a className="btn-ghost" href={api.exportCompareUrl(project.id, exportPage)}>Compare (Page {exportPage})</a>
+              </div>
+            </div>
+
+            {pages.length === 0
+              ? <div className="card p-5 text-sm text-slate-400">Pages ki jaankari abhi nahi mili. Refresh karke dekho.</div>
+              : <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
+                  {pages.map((p) => (
+                    <div key={p.page} className={`card overflow-hidden ${selected.has(p.page) ? '!border-violet-400' : ''}`}>
+                      <button className="block w-full" onClick={() => openEditor(project.id, p.page)} title="Editor kholo">
+                        <img src={api.imageUrl(project.id, p.page, 'original')} alt={`Page ${p.page}`}
+                          className="w-full h-44 object-contain bg-black/40" loading="lazy" />
+                      </button>
+                      <div className="p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="flex items-center gap-2 text-sm font-semibold cursor-pointer">
+                            <input type="checkbox" checked={selected.has(p.page)} onChange={() => toggle(p.page)} className="h-4 w-4 accent-violet-500" />
+                            Page {p.page}
+                          </label>
+                          <StatusBadge status={p.status} />
+                        </div>
+                        {p.error && <p className="text-xs text-red-300 break-words">{p.error}</p>}
+                        <div className="flex gap-2">
+                          <button className="btn-ghost !px-2 !py-1 text-xs flex-1" onClick={() => openEditor(project.id, p.page)}>Editor Kholo</button>
+                          {['failed', 'error'].includes(p.status.toLowerCase()) && (
+                            <button className="btn-primary !px-2 !py-1 text-xs flex-1" disabled={acting}
+                              onClick={() => void act(() => api.reprocessPage(project.id, p.page), `Page ${p.page} dobara process shuru.`)}>Dobara Try Karo</button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>}
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
