@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, errMsg, type Project } from '../services/api'
+import { api, errMsg, pageFromCache, type Project } from '../services/api'
 import { ErrorBox, Loading, OkBox, PageTitle, StatusBadge } from '../components/ui'
 
 const isBusy = (s?: string) => ['working', 'processing', 'running', 'queued'].includes((s || '').toLowerCase())
+const isDone = (s?: string) => ['done', 'completed', 'translated'].includes((s || '').toLowerCase())
+// Pehle 3 page priority par bante hain, taaki padhna turant shuru ho jaye.
+const PRIORITY_PAGES = 3
 
 export default function Translate({ projectId, setProjectId, openEditor }: {
   projectId: string | null
@@ -19,12 +22,18 @@ export default function Translate({ projectId, setProjectId, openEditor }: {
   const [acting, setActing] = useState(false)
   const [drag, setDrag] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [newlyDone, setNewlyDone] = useState<Set<number>>(new Set())
+  const prevStatus = useRef<Map<number, string>>(new Map())
   const fileRef = useRef<HTMLInputElement>(null)
 
   const load = useCallback(async (id: string, quiet = false) => {
     if (!quiet) setLoading(true)
     try {
       const p = await api.getProject(id)
+      // Jo page abhi-abhi taiyaar hua, use "Naya taiyaar" nishaan se dikhao.
+      const fresh = (p.pages ?? []).filter((pg) => isDone(pg.status) && prevStatus.current.has(pg.page) && !isDone(prevStatus.current.get(pg.page)))
+      if (fresh.length) setNewlyDone((prev) => new Set([...prev, ...fresh.map((pg) => pg.page)]))
+      prevStatus.current = new Map((p.pages ?? []).map((pg) => [pg.page, pg.status]))
       setProject(p)
       if (!quiet) setError('')
       return p
@@ -33,15 +42,17 @@ export default function Translate({ projectId, setProjectId, openEditor }: {
   }, [])
 
   useEffect(() => {
-    if (projectId) { setSelected(new Set()); void load(projectId) }
+    if (projectId) { setSelected(new Set()); setNewlyDone(new Set()); prevStatus.current = new Map(); void load(projectId) }
     else setProject(null)
   }, [projectId, load])
 
   const busy = !!project && (isBusy(project.status) || (project.pages ?? []).some((p) => isBusy(p.status)))
 
+  // Process chalte waqt har 1.5 second me haal lao — taiyaar page turant dikhega,
+  // poora chapter khatam hone ka intezaar nahi karna padega.
   useEffect(() => {
     if (!projectId || !busy) return
-    const t = setInterval(() => { void load(projectId, true) }, 2000)
+    const t = setInterval(() => { void load(projectId, true) }, 1500)
     return () => clearInterval(t)
   }, [projectId, busy, load])
 
@@ -71,7 +82,10 @@ export default function Translate({ projectId, setProjectId, openEditor }: {
   }
 
   const pages = project?.pages ?? []
-  const done = pages.filter((p) => ['done', 'completed', 'translated'].includes(p.status.toLowerCase())).length
+  const done = pages.filter((p) => isDone(p.status)).length
+  const working = pages.filter((p) => isBusy(p.status)).length
+  const failed = pages.filter((p) => ['failed', 'error'].includes(p.status.toLowerCase())).length
+  const cachedCount = pages.filter((p) => pageFromCache(p)).length
   const toggle = (n: number) => setSelected((prev) => { const s = new Set(prev); if (s.has(n)) s.delete(n); else s.add(n); return s })
 
   return (
@@ -103,8 +117,8 @@ export default function Translate({ projectId, setProjectId, openEditor }: {
               <div className="flex flex-wrap items-center gap-3">
                 <h2 className="font-bold break-all">{project.name}</h2>
                 <StatusBadge status={project.status} />
-                <span className="text-sm text-slate-400">{done}/{project.total_pages} pages done</span>
-                {busy && <span className="text-sm text-sky-300">Process chal raha hai — har 2 second me update…</span>}
+                <span className="text-sm text-slate-400">{done}/{project.total_pages} pages done{working ? ` · ${working} chal rahe hain` : ''}{failed ? ` · ${failed} fail` : ''}{cachedCount ? ` · ${cachedCount} cache se` : ''}</span>
+                {busy && <span className="text-sm text-sky-300">Process chal raha hai — taiyaar page turant yahi dikhega…</span>}
               </div>
               <div className="mt-3 h-2 rounded-full bg-ink overflow-hidden">
                 <div className="h-full bg-gradient-to-r from-violet-500 to-sky-400 transition-all"
@@ -122,7 +136,7 @@ export default function Translate({ projectId, setProjectId, openEditor }: {
                   onClick={() => void act(() => api.cancelProject(project.id), 'Cancel bhej diya gaya.')}>Cancel Karo</button>
                 <button className="btn-ghost" onClick={() => void load(project.id)}>Refresh</button>
               </div>
-              <p className="text-xs text-slate-400 mt-2">Koi page select nahi kiya to saare pages process honge. Specific pages ke liye neeche checkbox lagao.</p>
+              <p className="text-xs text-slate-400 mt-2">Koi page select nahi kiya to saare pages process honge. Specific pages ke liye neeche checkbox lagao. <b>Page 1–{PRIORITY_PAGES} priority par hain</b> — ye sabse pehle taiyaar honge, taaki tum padhna turant shuru kar sako, baki page peeche bante rahenge.</p>
 
               <div className="flex flex-wrap items-end gap-2 mt-5 border-t border-line pt-4">
                 <span className="font-semibold text-sm mr-1">Export:</span>
@@ -142,10 +156,17 @@ export default function Translate({ projectId, setProjectId, openEditor }: {
               ? <div className="card p-5 text-sm text-slate-400">Pages ki jaankari abhi nahi mili. Refresh karke dekho.</div>
               : <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
                   {pages.map((p) => (
-                    <div key={p.page} className={`card overflow-hidden ${selected.has(p.page) ? '!border-violet-400' : ''}`}>
-                      <button className="block w-full" onClick={() => openEditor(project.id, p.page)} title="Editor kholo">
-                        <img src={api.imageUrl(project.id, p.page, 'thumb')} alt={`Page ${p.page}`}
+                    <div key={p.page} className={`card overflow-hidden ${selected.has(p.page) ? '!border-violet-400' : ''} ${newlyDone.has(p.page) ? '!border-emerald-400 ring-2 ring-emerald-400/40' : ''}`}>
+                      <button className="block w-full relative" onClick={() => openEditor(project.id, p.page)} title="Editor kholo">
+                        {/* Done hote hi URL badal jata hai, isliye taiyaar tasveer turant refresh hoti hai */}
+                        <img src={api.imageUrl(project.id, p.page, 'thumb', isDone(p.status) ? 2 : undefined)} alt={`Page ${p.page}`}
                           className="w-full h-44 object-contain bg-black/40" loading="lazy" />
+                        {p.page <= PRIORITY_PAGES && (
+                          <span className="absolute top-2 left-2 rounded-full border border-violet-400 bg-violet-600/90 px-2 py-0.5 text-[11px] font-bold text-white">★ Pehle ye page</span>
+                        )}
+                        {newlyDone.has(p.page) && (
+                          <span className="absolute top-2 right-2 rounded-full border border-emerald-400 bg-emerald-600/90 px-2 py-0.5 text-[11px] font-bold text-white">Naya taiyaar</span>
+                        )}
                       </button>
                       <div className="p-3 space-y-2">
                         <div className="flex items-center justify-between gap-2">
@@ -155,6 +176,12 @@ export default function Translate({ projectId, setProjectId, openEditor }: {
                           </label>
                           <StatusBadge status={p.status} />
                         </div>
+                        {(pageFromCache(p) || p.page <= PRIORITY_PAGES) && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {p.page <= PRIORITY_PAGES && <span className="rounded-full border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 text-[11px] font-semibold text-violet-200">Priority — pehle banega</span>}
+                            {pageFromCache(p) && <span className="rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-semibold text-sky-200" title="Ye page pehle se taiyaar rakha tha, dobara Gemini call nahi hui">Cache se — turant aaya</span>}
+                          </div>
+                        )}
                         {p.error && <p className="text-xs text-red-300 break-words">{p.error}</p>}
                         <div className="flex gap-2">
                           <button className="btn-ghost !px-2 !py-1 text-xs flex-1" onClick={() => openEditor(project.id, p.page)}>Editor Kholo</button>
