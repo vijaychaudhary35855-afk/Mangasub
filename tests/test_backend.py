@@ -296,16 +296,16 @@ def test_model_badges_and_recommendation():
     from services.translator import annotate_model, recommended_model
 
     best = annotate_model("models/gemini-3.8-flash")
-    assert best["badge"] == "Best (quality+speed)" and best["rank"] == 0
+    assert best["badge"] == "Quality/mushkil page" and best["rank"] == 1
     lite = annotate_model("models/gemini-3.5-flash-lite")
-    assert "Sabse fast" in lite["badge"] and lite["rank"] == 1
+    assert "Roz ka best" in lite["badge"] and lite["rank"] == 0
     hydro = annotate_model("models/gemini-4-hydrogen")
-    assert "tez dimaag" in hydro["badge"] and hydro["rank"] == 2
+    assert "Tez dimaag" in hydro["badge"] and hydro["rank"] == 2
     for paid_name in ("models/gemini-3.8-carbon", "models/gemini-3.8-neon",
                       "models/gemini-2.5-pro", "models/gemini-2.5-flash-image"):
         m = annotate_model(paid_name)
         assert m["paid"] is True and m["badge"] == "Paid", paid_name
-    assert recommended_model([lite, best]) == "models/gemini-3.8-flash"
+    assert recommended_model([lite, best]) == "models/gemini-3.5-flash-lite"
     assert recommended_model([annotate_model("models/gemini-2.5-pro"), lite]) \
         == "models/gemini-3.5-flash-lite"
 
@@ -340,16 +340,18 @@ def test_parallel_processing_and_quota_pause(monkeypatch):
     import threading as _th
     lock = _th.Lock()
 
-    def slow_ocr(project, page_no, image_path, settings):
+    def slow_ocr(project, pages, settings, pacer=None, use_cache=True):
         with lock:
-            active["now"] += 1
+            active["now"] += len(pages)
             active["max"] = max(active["max"], active["now"])
         time.sleep(0.3)
         with lock:
-            active["now"] -= 1
-        return [bubble_region()]
+            active["now"] -= len(pages)
+        return {"regions": {n: [bubble_region()] for n, _ in pages},
+                "cached": {}, "errors": {}, "pause_error": None}
 
-    monkeypatch.setattr(processing.manga_ocr, "ocr_page", slow_ocr)
+    monkeypatch.setattr(processing.manga_ocr, "batch_size", lambda settings: 2)
+    monkeypatch.setattr(processing.manga_ocr, "ocr_pages_batch", slow_ocr)
     t0 = time.time()
     client.post(f"/api/projects/{pid}/process", json={"pages": None})
     project = wait_project(pid, {"completed", "failed", "paused"}, timeout=30)
@@ -364,10 +366,11 @@ def test_parallel_processing_and_quota_pause(monkeypatch):
         files={"file": ("quota.pdf", make_pdf_bytes(6), "application/pdf")})
     qpid = resp.json()["id"]
 
-    def quota_ocr(project, page_no, image_path, settings):
-        raise QuotaError("API limit khatam ho gayi (429 quota).")
+    def quota_ocr(project, pages, settings, pacer=None, use_cache=True):
+        return {"regions": {}, "cached": {}, "errors": {},
+                "pause_error": "API limit khatam ho gayi (429 quota)."}
 
-    monkeypatch.setattr(processing.manga_ocr, "ocr_page", quota_ocr)
+    monkeypatch.setattr(processing.manga_ocr, "ocr_pages_batch", quota_ocr)
     client.post(f"/api/projects/{qpid}/process", json={"pages": None})
     project = wait_project(qpid, {"paused", "failed", "completed"}, timeout=30)
     assert project["status"] == "paused"
