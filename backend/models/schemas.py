@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 class SettingsIn(BaseModel):
     style: str = "Natural"
-    font_family: str = "DejaVu Sans"
+    font_family: str = "Comic Neue"
     font_size_pct: float = 100
     text_color: str = "#111111"
     alignment: str = "center"
@@ -19,6 +19,13 @@ class SettingsIn(BaseModel):
     ocr_refine: bool = True
     auto_translate: bool = True
     manual_review: bool = False
+    # Speed/quality (Preferences): 0 = auto (model ke hisaab se page/call)
+    pages_per_call: int = 0
+    rate_pacing: bool = True
+    gemini_image_px: int = 1280
+    jpeg_quality: int = 80
+    use_bubble_detector: bool = True
+    use_inpaint_model: bool = True
 
 
 DEFAULT_SETTINGS = SettingsIn().model_dump()
@@ -34,6 +41,19 @@ class ModelIn(BaseModel):
 
 class ProcessIn(BaseModel):
     pages: Optional[List[int]] = None
+
+
+class GlossaryEntryIn(BaseModel):
+    source: str = ""
+    target: str = ""
+    translation: Optional[str] = None
+
+
+class GlossaryIn(BaseModel):
+    """Glossary teen roop me aa sakti hai: text lines, entries list, ya map."""
+    glossary: Optional[Any] = None
+    entries: Optional[List[Any]] = None
+    text: Optional[str] = None
 
 
 class RegionIn(BaseModel):
