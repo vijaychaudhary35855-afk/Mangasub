@@ -17,9 +17,24 @@ const NAV: [View, string][] = [
   ['preferences', 'Preferences'],
 ]
 
+const LAST_PROJECT_KEY = 'mangasub-last-project'
+
 export default function App() {
-  const [view, setView] = useState<View>('dashboard')
-  const [projectId, setProjectId] = useState<string | null>(null)
+  // Page band karke wapas aao to wahi project khule, taaki atka/chalta
+  // kaam aur Resume button turant dikhe — Projects me dhoondna na pade.
+  const [projectId, setProjectIdState] = useState<string | null>(() => {
+    try { return localStorage.getItem(LAST_PROJECT_KEY) } catch { return null }
+  })
+  const [view, setView] = useState<View>(() => {
+    try { return localStorage.getItem(LAST_PROJECT_KEY) ? 'translate' : 'dashboard' } catch { return 'dashboard' }
+  })
+  const setProjectId = (id: string | null) => {
+    setProjectIdState(id)
+    try {
+      if (id) localStorage.setItem(LAST_PROJECT_KEY, id)
+      else localStorage.removeItem(LAST_PROJECT_KEY)
+    } catch { /* ignore */ }
+  }
   const [editorPage, setEditorPage] = useState(1)
   // Backend (Render free) 15 minute me so jata hai — page khulte hi ping
   // bhej kar jaga do, taaki upload ke time 1 minute ka wait na lage.
