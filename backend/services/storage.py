@@ -67,9 +67,9 @@ def _sanitize_settings(s: dict) -> dict:
     if s.get("alignment") not in ("left", "center", "right"):
         s["alignment"] = "center"
     try:
-        s["dpi"] = int(clamp(int(s.get("dpi", 250)), 200, 300))
+        s["dpi"] = int(clamp(int(s.get("dpi", 200)), 200, 300))
     except Exception:
-        s["dpi"] = 250
+        s["dpi"] = 200
     try:
         s["font_size_pct"] = round(clamp(float(s.get("font_size_pct", 100)), 70, 110), 2)
     except Exception:
