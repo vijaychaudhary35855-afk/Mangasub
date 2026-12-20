@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { api } from './services/api'
 import Dashboard from './pages/Dashboard'
 import Translate from './pages/Translate'
 import Projects from './pages/Projects'
@@ -20,6 +21,28 @@ export default function App() {
   const [view, setView] = useState<View>('dashboard')
   const [projectId, setProjectId] = useState<string | null>(null)
   const [editorPage, setEditorPage] = useState(1)
+  // Backend (Render free) 15 minute me so jata hai — page khulte hi ping
+  // bhej kar jaga do, taaki upload ke time 1 minute ka wait na lage.
+  const [backend, setBackend] = useState<'waking' | 'up' | 'down'>('waking')
+
+  useEffect(() => {
+    let alive = true
+    const started = Date.now()
+    const ping = async () => {
+      while (alive && Date.now() - started < 120000) {
+        try {
+          await api.health()
+          if (alive) setBackend('up')
+          return
+        } catch {
+          await new Promise((r) => setTimeout(r, 3000))
+        }
+      }
+      if (alive) setBackend('down')
+    }
+    void ping()
+    return () => { alive = false }
+  }, [])
 
   const openProject = (id: string) => { setProjectId(id); setView('translate') }
   const openEditor = (id: string, page: number) => { setProjectId(id); setEditorPage(page); setView('editor') }
@@ -45,6 +68,13 @@ export default function App() {
           </nav>
         </div>
       </header>
+      {backend !== 'up' && (
+        <div className={`border-b px-4 py-2 text-center text-sm ${backend === 'waking' ? 'border-sky-500/40 bg-sky-500/10 text-sky-100' : 'border-red-500/40 bg-red-500/10 text-red-100'}`}>
+          {backend === 'waking'
+            ? 'Backend jaag raha hai… pehli baar me lagbhag 1 minute lag sakta hai, page khula rakho.'
+            : 'Backend jawab nahi de raha. Thodi der me page refresh karke dekho.'}
+        </div>
+      )}
       <main className="mx-auto max-w-7xl px-4 py-6">
         {view === 'dashboard' && <Dashboard goTranslate={() => setView('translate')} openProject={openProject} goKeys={() => setView('keys')} />}
         {view === 'translate' && <Translate projectId={projectId} setProjectId={setProjectId} openEditor={openEditor} />}
