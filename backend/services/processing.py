@@ -17,8 +17,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from models.schemas import normalize_region
-from services import (image_cleaner, manga_ocr, pdf_exporter, pdf_processor,
-                      storage, typesetter)
+from services import (image_cleaner, manga_ocr, panel_safe, pdf_exporter,
+                      pdf_processor, storage, translator, typesetter)
 from services.translator import ConfigError, GeminiError, QuotaError
 
 
@@ -104,6 +104,26 @@ def process_one_page(project: dict, page_no: int, settings: dict) -> list:
     regions = manga_ocr.ocr_page(project, page_no, original, settings)
     image_cleaner.clean_image(original, cleaned, regions)
     regions = typesetter.typeset_image(cleaned, translated, regions, settings)
+    # Bubble me fit na ho to ek baar chhoti translation mango, fir dobara likho
+    overflow = [r for r in regions if r.get("overflow") and r.get("translation")]
+    if overflow:
+        try:
+            api_key, model = manga_ocr.require_active_key_model()
+            changed = False
+            for r in overflow:
+                short = translator.shorten_text(
+                    r["translation"], api_key, model, settings,
+                    max_chars=max(12, int(len(r["translation"]) * 0.65)))
+                if short and short != r["translation"]:
+                    r["translation"] = short
+                    changed = True
+            if changed:
+                regions = [normalize_region(r, i, settings)
+                           for i, r in enumerate(regions)]
+                image_cleaner.clean_image(original, cleaned, regions)
+                regions = typesetter.typeset_image(cleaned, translated, regions, settings)
+        except Exception:
+            pass  # chhota na mile to overflow warning ke saath waisa hi rahe
     return regions
 
 
@@ -115,6 +135,13 @@ def retypeset_page(project: dict, page_no: int, regions: list, settings: dict) -
         int(project.get("dpi") or 200))
     cleaned = pdf_exporter.page_image_path(pdir, page_no, "cleaned")
     translated = pdf_exporter.page_image_path(pdir, page_no, "translated")
+    regions = [normalize_region(r, i, settings) for i, r in enumerate(regions)]
+    # Editor se aaye box par bhi panel suraksha: bubble seema asal wali rakho
+    # (user ne box khisakaya ho to safe_clean dobara napo, preserve waisa hi)
+    for r in regions:
+        if not r.get("preserve_original"):
+            r["safe_clean"] = None
+    regions = panel_safe.refine_regions(original, regions, settings)
     regions = [normalize_region(r, i, settings) for i, r in enumerate(regions)]
     image_cleaner.clean_image(original, cleaned, regions)
     regions = typesetter.typeset_image(cleaned, translated, regions, settings)
