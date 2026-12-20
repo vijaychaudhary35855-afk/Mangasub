@@ -93,9 +93,16 @@ def _block_size(draw, lines, font):
     return width, line_h * len(lines), line_h
 
 
-def _fit(draw, text, family, bold, italic, box_w, box_h, pct):
-    """Binary-search the largest font size that fits. Returns (font, lines, overflow)."""
-    min_size, max_size = 8, max(10, int(box_h))
+def _fit(draw, text, family, bold, italic, box_w, box_h, pct, cap_px=None):
+    """Bubble me fit hone wala sabse bada font, par asal akshar se bada nahi.
+
+    cap_px = original line_height. Isi cap ki wajah se text dev-size bankar
+    bubble se bahar nahi nikalta (purani sabse badi dikkat).
+    """
+    min_size = 8
+    max_size = max(10, int(box_h))
+    if cap_px:
+        max_size = min(max_size, max(min_size, int(cap_px * 1.12)))
     best = None
     lo, hi = min_size, max_size
     while lo <= hi:
@@ -146,17 +153,24 @@ def typeset_image(cleaned_path: Path, output_path: Path, regions: list, settings
         y1 = bbox[1] / 1000.0 * height
         x2 = bbox[2] / 1000.0 * width
         y2 = bbox[3] / 1000.0 * height
-        # inset so text does not touch the bubble border
-        pad_x = max(4.0, (x2 - x1) * 0.06)
-        pad_y = max(4.0, (y2 - y1) * 0.06)
+        # inset: oval bubble ke kone khaali hote hain, wahan text na jaye
+        if region.get("bubble_shape") == "ellipse":
+            pad_x = max(6.0, (x2 - x1) * 0.14)
+            pad_y = max(6.0, (y2 - y1) * 0.13)
+        else:
+            pad_x = max(4.0, (x2 - x1) * 0.05)
+            pad_y = max(4.0, (y2 - y1) * 0.06)
         box_w = max(10.0, (x2 - x1) - 2 * pad_x)
         box_h = max(10.0, (y2 - y1) - 2 * pad_y)
         pct = region.get("font_size_pct") or settings.get("font_size_pct", 100)
         pct = max(70.0, min(110.0, float(pct)))
+        cap_px = float(region.get("line_height") or 0) / 1000.0 * height or None
         font, lines, overflow = _fit(
             draw, text, family, bool(region.get("bold")), bool(region.get("italic")),
-            box_w, box_h, pct)
+            box_w, box_h, pct, cap_px=cap_px)
         region["overflow"] = bool(overflow)
+        if overflow:
+            region["needs_review"] = True
         _, block_h, line_h = _block_size(draw, lines, font)
         start_y = y1 + pad_y + max(0.0, (box_h - block_h) / 2.0)
         alignment = region.get("alignment") or settings.get("alignment", "center")
