@@ -1,13 +1,25 @@
-"""Filesystem storage: settings, API keys, project state.
+"""Storage: settings, API keys, project state, project files.
 
-Everything lives under <mangasub>/storage (override with MANGASUB_STORAGE).
-API keys are stored server-side only, file mode 0600, never returned.
+Do tareeke:
+- SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY env ho to sab kuch Supabase me
+  save hota hai (mangasub_kv table + private 'mangasub-files' bucket),
+  taaki Render restart/deploy ke baad bhi key/model/setting/project bachein.
+  Gemini key database me Fernet-encrypted rehti hai, saade text me nahi.
+- Env na ho (laptop) to pehle jaisa local file storage:
+  <mangasub>/storage (override MANGASUB_STORAGE), keys.json mode 0600.
+API keys server-side hi rehti hain, browser ko kabhi wapas nahi milti.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+import mimetypes
 import os
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -15,6 +27,107 @@ from typing import Optional
 from models.schemas import DEFAULT_SETTINGS, clamp
 
 _LOCK = threading.RLock()
+_KV_CACHE: dict = {}
+_BUCKET = "mangasub-files"
+
+
+def _supabase_url() -> Optional[str]:
+    url = (os.environ.get("SUPABASE_URL") or "").rstrip("/")
+    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or ""
+    return url if url and key else None
+
+
+def remote_enabled() -> bool:
+    return _supabase_url() is not None
+
+
+def _remote_call(method: str, path: str, body=None, raw: Optional[bytes] = None,
+                 content_type: Optional[str] = None, extra_headers: Optional[dict] = None):
+    """Supabase REST/Storage call. Returns (status, parsed_json_or_bytes)."""
+    base = _supabase_url()
+    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or ""
+    data = raw if raw is not None else (
+        json.dumps(body).encode() if body is not None else None)
+    req = urllib.request.Request(base + path, data=data, method=method)
+    req.add_header("apikey", key)
+    req.add_header("Authorization", "Bearer " + key)
+    if data is not None:
+        req.add_header("Content-Type", content_type or "application/json")
+    for k, v in (extra_headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            payload = resp.read()
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        payload = exc.read()
+        status = exc.code
+    if content_type == "application/octet-stream" or path.startswith("/storage/v1/object/") and method == "GET":
+        return status, payload
+    try:
+        return status, json.loads(payload.decode() or "null")
+    except Exception:
+        return status, payload
+
+
+def _kv_get(key: str):
+    if key in _KV_CACHE:
+        return _KV_CACHE[key]
+    q = urllib.parse.quote(key, safe="")
+    status, data = _remote_call(
+        "GET", f"/rest/v1/mangasub_kv?key=eq.{q}&select=value")
+    if status != 200:
+        raise RuntimeError(f"Supabase se data nahi mila (status {status}). Thodi der baad dobara try karo.")
+    value = data[0]["value"] if isinstance(data, list) and data else None
+    _KV_CACHE[key] = value
+    return value
+
+
+def _kv_set(key: str, value) -> None:
+    status, _ = _remote_call(
+        "POST", "/rest/v1/mangasub_kv",
+        body={"key": key, "value": value, "updated_at": now_iso()},
+        extra_headers={"Prefer": "resolution=merge-duplicates"})
+    if status not in (200, 201, 204):
+        raise RuntimeError(f"Supabase me save nahi hua (status {status}). Key/setting save nahi hui, dobara try karo.")
+    _KV_CACHE[key] = value
+
+
+def _kv_delete(key: str) -> None:
+    q = urllib.parse.quote(key, safe="")
+    status, _ = _remote_call("DELETE", f"/rest/v1/mangasub_kv?key=eq.{q}")
+    if status not in (200, 204):
+        raise RuntimeError(f"Supabase se delete nahi hua (status {status}).")
+    _KV_CACHE.pop(key, None)
+
+
+def _kv_keys(prefix: str):
+    q = urllib.parse.quote(prefix + "*", safe="*")
+    status, data = _remote_call(
+        "GET", f"/rest/v1/mangasub_kv?key=like.{q}&select=key")
+    if status != 200:
+        raise RuntimeError(f"Supabase se list nahi mili (status {status}).")
+    return sorted(row["key"] for row in data) if isinstance(data, list) else []
+
+
+# ------------------------------------------------------------- encryption
+def _fernet():
+    from cryptography.fernet import Fernet
+    secret = (os.environ.get("MANGASUB_ENCRYPTION_SECRET")
+              or os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "")
+    digest = hashlib.sha256(secret.encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _encrypt(text: str) -> str:
+    return _fernet().encrypt(text.encode()).decode()
+
+
+def _decrypt(token: str) -> Optional[str]:
+    try:
+        return _fernet().decrypt(token.encode()).decode()
+    except Exception:
+        return None
 
 
 def storage_root() -> Path:
@@ -53,7 +166,10 @@ def _read_json(path: Path, default):
 # ---------------------------------------------------------------- settings
 def get_settings() -> dict:
     with _LOCK:
-        data = _read_json(storage_root() / "settings.json", {})
+        if remote_enabled():
+            data = _kv_get("settings") or {}
+        else:
+            data = _read_json(storage_root() / "settings.json", {})
         merged = dict(DEFAULT_SETTINGS)
         if isinstance(data, dict):
             merged.update({k: v for k, v in data.items() if k in DEFAULT_SETTINGS})
@@ -91,6 +207,8 @@ def save_settings(data: dict) -> dict:
         merged = dict(DEFAULT_SETTINGS)
         merged.update({k: v for k, v in (data or {}).items() if k in DEFAULT_SETTINGS})
         clean = _sanitize_settings(merged)
+        if remote_enabled():
+            _kv_set("settings", clean)
         _atomic_write_json(storage_root() / "settings.json", clean)
         return clean
 
@@ -101,6 +219,19 @@ def _keys_path() -> Path:
 
 
 def _read_keys() -> dict:
+    if remote_enabled():
+        data = _kv_get("keys") or {}
+        if not isinstance(data, dict):
+            data = {}
+        slots = {}
+        raw_slots = data.get("slots") if isinstance(data.get("slots"), dict) else {}
+        for slot, entry in raw_slots.items():
+            entry = dict(entry or {})
+            enc = entry.pop("api_key_enc", None)
+            if enc:
+                entry["api_key"] = _decrypt(enc) or ""
+            slots[slot] = entry
+        return {"active_slot": data.get("active_slot"), "slots": slots}
     data = _read_json(_keys_path(), {})
     if not isinstance(data, dict):
         data = {}
@@ -109,6 +240,16 @@ def _read_keys() -> dict:
 
 
 def _write_keys(data: dict) -> None:
+    if remote_enabled():
+        stored = {"active_slot": data.get("active_slot"), "slots": {}}
+        for slot, entry in (data.get("slots") or {}).items():
+            entry = dict(entry or {})
+            plain = entry.pop("api_key", None)
+            if plain:
+                entry["api_key_enc"] = _encrypt(plain)
+            stored["slots"][slot] = entry
+        _kv_set("keys", stored)
+        return
     _atomic_write_json(_keys_path(), data, mode=0o600)
 
 
@@ -199,6 +340,10 @@ def project_dir(project_id: str) -> Path:
 
 
 def load_project(project_id: str) -> Optional[dict]:
+    if remote_enabled():
+        data = _kv_get(f"project:{project_id}")
+        if isinstance(data, dict):
+            return data
     path = project_dir(project_id) / "state.json"
     if not path.exists():
         return None
@@ -209,12 +354,101 @@ def load_project(project_id: str) -> Optional[dict]:
 def save_project(project: dict) -> dict:
     with _LOCK:
         project["updated_at"] = now_iso()
+        if remote_enabled():
+            _kv_set(f"project:{project['id']}", project)
         _atomic_write_json(project_dir(project["id"]) / "state.json", project)
         return project
 
 
 def list_project_ids():
+    ids = set()
+    if remote_enabled():
+        ids.update(k.split(":", 1)[1] for k in _kv_keys("project:"))
     base = storage_root() / "projects"
-    if not base.exists():
+    if base.exists():
+        ids.update(p.name for p in base.iterdir() if (p / "state.json").exists())
+    return sorted(ids)
+
+
+def delete_project_state(project_id: str) -> None:
+    with _LOCK:
+        if remote_enabled():
+            _kv_delete(f"project:{project_id}")
+            _remote_call("DELETE", f"/storage/v1/object/{_BUCKET}",
+                         body={"prefixes": [project_id]})
+
+
+# --------------------------------------------------------- project files
+# Original PDF + cleaned/translated page Supabase private bucket me rehte
+# hain, taaki restart ke baad bhi project khule aur export bane. Page
+# render/thumbnail original PDF se dobara ban jate hain, wo upload nahi.
+_SYNC_DIRS = ("cleaned", "translated")
+
+
+def _upload_file(local: Path, remote_path: str) -> None:
+    ctype = mimetypes.guess_type(local.name)[0] or "application/octet-stream"
+    status, _ = _remote_call(
+        "POST", f"/storage/v1/object/{_BUCKET}/{remote_path}",
+        raw=local.read_bytes(), content_type=ctype,
+        extra_headers={"x-upsert": "true"})
+    if status not in (200, 201):
+        raise RuntimeError(f"File Supabase me save nahi hui: {local.name} (status {status}).")
+
+
+def sync_project_files(project_id: str) -> None:
+    """Local project files ko bucket me bhejo (remote band ho to kuch nahi)."""
+    if not remote_enabled():
+        return
+    pdir = project_dir(project_id)
+    original = pdir / "original.pdf"
+    if original.exists():
+        _upload_file(original, f"{project_id}/original.pdf")
+    for sub in _SYNC_DIRS:
+        folder = pdir / sub
+        if folder.exists():
+            for f in sorted(folder.glob("*.png")):
+                _upload_file(f, f"{project_id}/{sub}/{f.name}")
+
+
+def _download_file(remote_path: str, local: Path) -> bool:
+    status, payload = _remote_call(
+        "GET", f"/storage/v1/object/{_BUCKET}/{remote_path}",
+        content_type="application/octet-stream")
+    if status != 200 or not isinstance(payload, (bytes, bytearray)):
+        return False
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_bytes(bytes(payload))
+    return True
+
+
+def _list_remote(prefix: str):
+    status, data = _remote_call(
+        "POST", f"/storage/v1/object/list/{_BUCKET}",
+        body={"prefix": prefix, "limit": 1000})
+    if status != 200 or not isinstance(data, list):
         return []
-    return sorted(p.name for p in base.iterdir() if (p / "state.json").exists())
+    return [row["name"] for row in data if row.get("name") and row.get("id")]
+
+
+def sync_page_files(project_id: str, page_no: int) -> None:
+    if not remote_enabled():
+        return
+    pdir = project_dir(project_id)
+    for sub in _SYNC_DIRS:
+        f = pdir / sub / f"page-{page_no:03d}.png"
+        if f.exists():
+            _upload_file(f, f"{project_id}/{sub}/{f.name}")
+
+
+def ensure_project_files(project_id: str) -> None:
+    """Restart ke baad local file gayab ho to bucket se wapas lao."""
+    if not remote_enabled():
+        return
+    pdir = project_dir(project_id)
+    if not (pdir / "original.pdf").exists():
+        _download_file(f"{project_id}/original.pdf", pdir / "original.pdf")
+    for sub in _SYNC_DIRS:
+        for name in _list_remote(f"{project_id}/{sub}"):
+            local = pdir / sub / name
+            if not local.exists():
+                _download_file(f"{project_id}/{sub}/{name}", local)
