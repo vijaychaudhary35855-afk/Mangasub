@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from models.schemas import normalize_region
-from services import (image_cleaner, manga_ocr, panel_safe, pdf_exporter,
+from services import (image_cleaner, manga_ocr, ocr_boxes, panel_safe, pdf_exporter,
                       pdf_processor, storage, translator, typesetter)
 from services.translator import ConfigError, GeminiError, QuotaError
 
@@ -141,6 +141,10 @@ def retypeset_page(project: dict, page_no: int, regions: list, settings: dict) -
     for r in regions:
         if not r.get("preserve_original"):
             r["safe_clean"] = None
+    # Editor ke dheele box ko bhi OCR line se tight karo, warna cleaner
+    # bubble border ko akshar samajh kar mita sakta hai
+    regions = ocr_boxes.match_regions(
+        regions, ocr_boxes.detect_lines(original, settings))
     regions = panel_safe.refine_regions(original, regions, settings)
     regions = [normalize_region(r, i, settings) for i, r in enumerate(regions)]
     image_cleaner.clean_image(original, cleaned, regions)
