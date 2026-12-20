@@ -374,8 +374,12 @@ def delete_project_state(project_id: str) -> None:
     with _LOCK:
         if remote_enabled():
             _kv_delete(f"project:{project_id}")
+            paths = [f"{project_id}/original.pdf"]
+            for sub in _SYNC_DIRS:
+                paths += [f"{project_id}/{sub}/{name}"
+                          for name in _list_remote(f"{project_id}/{sub}")]
             _remote_call("DELETE", f"/storage/v1/object/{_BUCKET}",
-                         body={"prefixes": [project_id]})
+                         body={"prefixes": paths})
 
 
 # --------------------------------------------------------- project files
