@@ -71,6 +71,8 @@ export default function Preferences() {
             </div>
             <div className="space-y-3 border-t border-line pt-4">
               <Toggle checked={s.preserve_sfx} onChange={(v) => setS({ ...s, preserve_sfx: v })} label="SFX (sound effect) original rakho — preserve SFX" />
+              <Toggle checked={!!s.translate_sfx} onChange={(v) => setS({ ...s, translate_sfx: v })} label="English SFX ka Hinglish karo (BOOM → DHADAM). Japanese SFX ko haath nahi lagega" />
+              <Toggle checked={s.ocr_refine !== false} onChange={(v) => setS({ ...s, ocr_refine: v })} label="Pakka OCR box (RapidOCR) — bubble ki sahi jagah, panel suraksha" />
               <Toggle checked={s.auto_translate} onChange={(v) => setS({ ...s, auto_translate: v })} label="Upload ke baad auto translate shuru karo" />
               <Toggle checked={s.manual_review} onChange={(v) => setS({ ...s, manual_review: v })} label="Manual review — har page khud check karunga" />
             </div>
