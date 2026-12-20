@@ -19,7 +19,7 @@ export function StatusBadge({ status }: { status: string }) {
       ? 'bg-red-500/15 text-red-300 border-red-500/40'
       : s === 'working' || s === 'processing' || s === 'running'
         ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
-        : s === 'cancelled' || s === 'canceled'
+        : s === 'cancelled' || s === 'canceled' || s === 'paused'
           ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
           : 'bg-slate-500/15 text-slate-300 border-slate-500/40'
   return <span className={`inline-block rounded-full border px-2 py-0.5 text-[11px] font-semibold capitalize ${cls}`}>{status || 'pending'}</span>
