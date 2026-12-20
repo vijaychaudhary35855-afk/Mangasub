@@ -21,8 +21,8 @@ export interface KeySlot {
   model: string | null
 }
 export interface KeysResponse { slots: KeySlot[]; active_slot: number | null }
-export interface ModelInfo { name: string; display_name: string }
-export type TestResult = { ok: true; models: ModelInfo[] } | { ok: false; error: string }
+export interface ModelInfo { name: string; display_name: string; badge?: string; paid?: boolean; recommended?: boolean; rank?: number }
+export type TestResult = { ok: true; models: ModelInfo[]; recommended?: string | null; auto_set_model?: string | null } | { ok: false; error: string }
 
 export interface Region {
   id: string
@@ -73,6 +73,11 @@ export interface Stats {
 const BACKEND_DOWN = 'Backend band hai ya jawab nahi de raha. Pehle backend chalu karo (port 8000), fir dobara try karo.'
 
 async function parseError(res: Response): Promise<string> {
+  // 502/503 matlab backend so raha tha / jaag raha hai — number wala
+  // "Server error (502)" user ko kabhi mat dikhao.
+  if (res.status === 502 || res.status === 503) {
+    return 'Backend jaag raha hai, thoda ruko… fir dobara try karo.'
+  }
   try {
     const data = await res.json()
     if (typeof data?.detail === 'string') return data.detail
@@ -85,13 +90,26 @@ async function parseError(res: Response): Promise<string> {
   }
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  let res: Response
-  try {
-    res = await fetch(path, init)
-  } catch {
-    throw new Error(BACKEND_DOWN)
+  const method = (init?.method || 'GET').toUpperCase()
+  // GET dobara try kar sakte hain: backend jaagte waqt 502 aaye to
+  // ~1 minute tak khud try karo, user ko error mat dikhao.
+  const attempts = method === 'GET' ? 12 : 1
+  let res: Response | null = null
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (attempt > 0) await sleep(4000)
+    try {
+      res = await fetch(path, init)
+    } catch {
+      res = null
+      continue
+    }
+    if ((res.status === 502 || res.status === 503) && attempt < attempts - 1) continue
+    break
   }
+  if (!res) throw new Error('Backend jaag raha hai, thoda ruko… fir dobara try karo.')
   if (!res.ok) throw new Error(await parseError(res))
   if (res.status === 204) return undefined as T
   const text = await res.text()
@@ -117,10 +135,25 @@ export const api = {
   putModel: (slot: number, model: string) => request<unknown>(`/api/keys/${slot}/model`, jsonInit('PUT', { model })),
   testKey: (slot: number) => request<TestResult>(`/api/keys/${slot}/test`, { method: 'POST' }),
 
-  uploadProject: (file: File) => {
+  uploadProject: (file: File, onProgress?: (pct: number) => void) => {
     const fd = new FormData()
     fd.append('file', file)
-    return request<Project>('/api/projects', { method: 'POST', body: fd })
+    if (!onProgress) return request<Project>('/api/projects', { method: 'POST', body: fd })
+    // XHR sirf upload % dikhane ke liye
+    return new Promise<Project>((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', '/api/projects')
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(Math.round(100 * e.loaded / e.total)) }
+      xhr.onload = () => {
+        try {
+          const data = JSON.parse(xhr.responseText)
+          if (xhr.status >= 200 && xhr.status < 300) resolve(data as Project)
+          else reject(new Error(typeof data?.detail === 'string' ? data.detail : `Server error (${xhr.status})`))
+        } catch { reject(new Error(BACKEND_DOWN)) }
+      }
+      xhr.onerror = () => reject(new Error(BACKEND_DOWN))
+      xhr.send(fd)
+    })
   },
   listProjects: async (): Promise<Project[]> => {
     const data = await request<Project[] | { projects: Project[] }>('/api/projects')
@@ -140,7 +173,7 @@ export const api = {
 
   getStats: () => request<Stats>('/api/stats'),
 
-  imageUrl: (id: string, page: number, kind: 'original' | 'translated' | 'cleaned', bust?: number) =>
+  imageUrl: (id: string, page: number, kind: 'original' | 'translated' | 'cleaned' | 'thumb', bust?: number) =>
     `/api/projects/${encodeURIComponent(id)}/pages/${page}/image/${kind}${bust ? `?t=${bust}` : ''}`,
   exportPdfUrl: (id: string) => `/api/projects/${encodeURIComponent(id)}/export/pdf`,
   exportZipUrl: (id: string) => `/api/projects/${encodeURIComponent(id)}/export/zip`,
