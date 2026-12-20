@@ -243,8 +243,13 @@ export default function Editor({ projectId, initialPage, back }: {
                       {typeof selected.confidence === 'number' && <span className="rounded-full border border-line bg-panel2 px-2 py-0.5 text-[11px]">Confidence {Math.round(selected.confidence * (selected.confidence <= 1 ? 100 : 1))}%</span>}
                     </div>
                     <div>
-                      <label className="label">Original English</label>
-                      <div className="rounded-xl bg-ink/70 border border-line px-3 py-2 text-sm whitespace-pre-wrap">{selected.original_text || '—'}</div>
+                      <label className="label">Original English (OCR galat ho to yahan theek karo)</label>
+                      <textarea className="input" rows={3} value={selected.original_text}
+                        onFocus={() => { focusSnapshot.current = clone(regions) }}
+                        onChange={(e) => updateSelected({ original_text: e.target.value }, false)}
+                        onBlur={() => { if (focusSnapshot.current && JSON.stringify(focusSnapshot.current) !== JSON.stringify(regions)) { undoStack.current.push(focusSnapshot.current); redoStack.current = []; setHistTick((t) => t + 1) } focusSnapshot.current = null }} />
+                      {selected.ocr_text && <p className="text-xs text-slate-400 mt-1">OCR ne padha: {selected.ocr_text}{typeof selected.ocr_confidence === 'number' ? ` (${Math.round(selected.ocr_confidence * 100)}%)` : ''}</p>}
+                      {selected.safe_clean === false && <p className="text-xs text-amber-300 mt-1">Panel suraksha: ye text drawing par hai, isliye original rakha gaya hai. Chaho to box theek karke Save karo.</p>}
                     </div>
                     <div>
                       <label className="label">Hinglish (edit karo)</label>
