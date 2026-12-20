@@ -30,9 +30,10 @@ import os
 import time
 
 try:
-    from services import bubble_detector
+    from services import bubble_detector, runtime_guard
 except ImportError:  # seedha module ke roop me chale to
     import bubble_detector  # type: ignore
+    import runtime_guard  # type: ignore
 
 MODEL_NAME = "migan_pipeline_v2.onnx"
 MODEL_URL = "https://huggingface.co/clickup/migan-onnx/resolve/main/migan_pipeline_v2.onnx"
@@ -40,30 +41,52 @@ MODEL_BYTES = 28_079_181
 MODEL_SHA256 = "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b"
 
 # MI-GAN inference peak bada hai; itni khaali RAM na ho to fallback.
-_MIN_FREE_MB = float(os.environ.get("MANGASUB_INPAINT_MIN_FREE_MB", "380"))
-_FAIL_COOLDOWN_S = 600.0
+# Render (512MB kul) par guard aur sakht: 450MB khaali chahiye, matlab
+# wahan aksar OpenCV fallback hi chalega — instance restart se behtar.
+def _min_free_mb() -> float:
+    env = os.environ.get("MANGASUB_INPAINT_MIN_FREE_MB")
+    if env:
+        try:
+            return float(env)
+        except Exception:
+            pass
+    return 450.0 if runtime_guard.is_render() else 380.0
+
+
+_MIN_FREE_MB = _min_free_mb()
+_RAM_RETRY_S = 60.0
 _MAX_CROP_PX = 512
 
 _session = None
-_failed_until = 0.0
+_download_failed = False   # download/load fail = is process me band
+_ram_retry_after = 0.0
 _last_error = ""
 
 
 def enabled(settings: dict | None = None) -> bool:
-    if os.environ.get("MANGASUB_INPAINT_MODEL", "1") == "0":
+    env = os.environ.get("MANGASUB_INPAINT_MODEL")
+    if env == "0":
+        return False
+    if runtime_guard.is_render() and env != "1":
+        # Render par default band (RAM). Chalu karna ho to env
+        # MANGASUB_INPAINT_MODEL=1 lagao; sakht RAM guard phir bhi lagega.
+        # Settings wala toggle akele Render par model nahi chalayega,
+        # kyunki uska default ON hai aur wahi RAM bhar raha tha.
         return False
     return bool((settings or {}).get("use_inpaint_model", True))
 
 
 def _get_session():
-    global _session, _failed_until, _last_error
+    global _session, _download_failed, _ram_retry_after, _last_error
     if _session is not None:
         return _session
-    if time.monotonic() < _failed_until:
+    if _download_failed or time.monotonic() < _ram_retry_after:
+        return None
+    if not bubble_detector.enough_ram(_min_free_mb()):
+        _ram_retry_after = time.monotonic() + _RAM_RETRY_S
+        _last_error = "MemoryError: RAM kam hai, MI-GAN chhoda, OpenCV fallback"
         return None
     try:
-        if not bubble_detector.enough_ram(_MIN_FREE_MB):
-            raise MemoryError("RAM kam hai, MI-GAN chhoda, OpenCV fallback")
         path = bubble_detector.download_model(
             MODEL_URL, MODEL_NAME, MODEL_BYTES, MODEL_SHA256)
         if path is None:
@@ -72,7 +95,7 @@ def _get_session():
         _last_error = ""
     except Exception as exc:
         _session = None
-        _failed_until = time.monotonic() + _FAIL_COOLDOWN_S
+        _download_failed = True  # is process me dobara try nahi
         _last_error = f"{type(exc).__name__}: {exc}"
     return _session
 
@@ -131,6 +154,6 @@ def status() -> dict:
         "last_error": _last_error,
         "model": MODEL_NAME,
         "model_bytes": MODEL_BYTES,
-        "min_free_mb": _MIN_FREE_MB,
+        "min_free_mb": _min_free_mb(),
         "free_ram_mb": bubble_detector.free_ram_mb(),
     }
