@@ -24,6 +24,12 @@ export default function App() {
   // Backend (Render free) 15 minute me so jata hai — page khulte hi ping
   // bhej kar jaga do, taaki upload ke time 1 minute ka wait na lage.
   const [backend, setBackend] = useState<'waking' | 'up' | 'down'>('waking')
+  const [theme, setTheme] = useState<'dark' | 'light'>(() =>
+    (typeof localStorage !== 'undefined' && localStorage.getItem('mangasub-theme') === 'light') ? 'light' : 'dark')
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    try { localStorage.setItem('mangasub-theme', theme) } catch { /* ignore */ }
+  }, [theme])
 
   useEffect(() => {
     let alive = true
@@ -58,7 +64,11 @@ export default function App() {
               <span className="block text-[11px] text-slate-400">English manga → Hinglish</span>
             </span>
           </button>
-          <nav className="flex flex-wrap gap-1 ml-auto">
+          <button className="btn-ghost !px-3 ml-auto" title="Dark / Light theme"
+            onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
+            {theme === 'dark' ? 'Light' : 'Dark'}
+          </button>
+          <nav className="flex flex-wrap gap-1">
             {NAV.map(([v, label]) => (
               <button key={v} onClick={() => setView(v)}
                 className={`rounded-xl px-3 py-2 text-sm font-semibold transition ${(view === v || (v === 'translate' && view === 'editor')) ? 'bg-violet-600 text-white' : 'text-slate-300 hover:bg-panel2'}`}>
