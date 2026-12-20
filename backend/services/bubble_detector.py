@@ -47,11 +47,16 @@ LABELS = ("bubble", "text_bubble", "text_free")
 
 # Inference ke liye itni khaali RAM chahiye, warna fallback.
 _MIN_FREE_MB = 170
-_FAIL_COOLDOWN_S = 600.0
+# Model download ki kul seema; fail ho to is process me dobara try nahi
+# (baar-baar download job ko atkati thi) — fallback se kaam chalega.
+DOWNLOAD_TIMEOUT_S = 60.0
+_RAM_RETRY_S = 60.0
 
 _session = None
-_failed_until = 0.0
+_download_failed = False   # download/load fail = is process me band
+_ram_retry_after = 0.0     # RAM kam = thodi der baad fir dekh sakte hain
 _last_error = ""
+_download_failures = set()  # jin model ka download ek baar fail hua
 
 
 # ---------------------------------------------------------------- cache/dir
@@ -98,13 +103,18 @@ def download_model(url: str, name: str, size: int, sha256: str) -> Path | None:
             return dest
     except Exception:
         pass
+    if name in _download_failures:
+        return None  # ek baar fail = is process me band, job na atke
     part = dest.with_suffix(dest.suffix + ".part")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "MangaSub/1.0"})
         h = hashlib.sha256()
         total = 0
-        with urllib.request.urlopen(req, timeout=180) as resp, open(part, "wb") as fh:
+        deadline = time.monotonic() + DOWNLOAD_TIMEOUT_S
+        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_S) as resp, open(part, "wb") as fh:
             while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("model download 60s se zyada atka")
                 chunk = resp.read(1 << 20)
                 if not chunk:
                     break
@@ -118,6 +128,7 @@ def download_model(url: str, name: str, size: int, sha256: str) -> Path | None:
         os.replace(part, dest)
         return dest
     except Exception:
+        _download_failures.add(name)
         try:
             part.unlink(missing_ok=True)
         except Exception:
@@ -190,14 +201,16 @@ def enabled(settings: dict | None) -> bool:
 
 
 def _get_session():
-    global _session, _failed_until, _last_error
+    global _session, _download_failed, _ram_retry_after, _last_error
     if _session is not None:
         return _session
-    if time.monotonic() < _failed_until:
+    if _download_failed or time.monotonic() < _ram_retry_after:
+        return None
+    if not enough_ram(_MIN_FREE_MB):
+        _ram_retry_after = time.monotonic() + _RAM_RETRY_S
+        _last_error = "MemoryError: RAM kam hai, detector chhoda"
         return None
     try:
-        if not enough_ram(_MIN_FREE_MB):
-            raise MemoryError("RAM kam hai, detector chhoda")
         path = download_model(MODEL_URL, MODEL_NAME, MODEL_BYTES, MODEL_SHA256)
         if path is None:
             raise IOError("detector model download nahi hua")
@@ -205,7 +218,7 @@ def _get_session():
         _last_error = ""
     except Exception as exc:  # kaam rukna nahi chahiye, fallback chalega
         _session = None
-        _failed_until = time.monotonic() + _FAIL_COOLDOWN_S
+        _download_failed = True  # is process me dobara try nahi
         _last_error = f"{type(exc).__name__}: {exc}"
     return _session
 
