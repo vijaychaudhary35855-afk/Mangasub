@@ -8,7 +8,8 @@ router = APIRouter(tags=["settings"])
 
 @router.get("/api/health")
 def health():
-    return {"ok": True}
+    return {"ok": True,
+            "storage": "supabase" if storage.remote_enabled() else "local"}
 
 
 @router.get("/api/settings")
