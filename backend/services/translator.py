@@ -18,7 +18,33 @@ from pathlib import Path
 import httpx
 from PIL import Image
 
+try:
+    from services.runtime_guard import log_stage, log_warn
+except ImportError:  # seedha module ke roop me chale to
+    from runtime_guard import log_stage, log_warn  # type: ignore
+
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+
+# Ek Gemini call zyada se zyada 90s; retry milakar ek batch-call 5
+# minute se zyada nahi atkega — uske baad saaf timeout error.
+GEMINI_TIMEOUT_S = 90.0
+GEMINI_DEADLINE_S = 300.0
+
+
+def _gemini_timeout_s() -> float:
+    try:
+        return max(5.0, float(os.environ.get(
+            "MANGASUB_GEMINI_TIMEOUT_S", str(GEMINI_TIMEOUT_S))))
+    except Exception:
+        return GEMINI_TIMEOUT_S
+
+
+def _gemini_deadline_s() -> float:
+    try:
+        return max(10.0, float(os.environ.get(
+            "MANGASUB_GEMINI_DEADLINE_S", str(GEMINI_DEADLINE_S))))
+    except Exception:
+        return GEMINI_DEADLINE_S
 
 
 def _client_kwargs() -> dict:
@@ -211,21 +237,42 @@ def _post_generate(api_key: str, model: str, payload: dict,
     url = f"{GEMINI_BASE}/models/{model_name}:generateContent"
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     last_exc = None
+    deadline = time.monotonic() + _gemini_deadline_s()
     for attempt in range(3):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            log_warn(f"gemini deadline paar model={model_name} "
+                     f"attempt={attempt + 1}")
+            raise GeminiError(
+                "Gemini call 5 minute se zyada atki rahi, isliye rok di. "
+                "Ho gaye page save hain; Process dabakar resume karo.")
+        timeout = min(_gemini_timeout_s(), remaining)
+        call_started = time.monotonic()
+        log_stage(f"gemini call start model={model_name} "
+                  f"attempt={attempt + 1} timeout_s={round(timeout)}")
         try:
-            with httpx.Client(timeout=120, **_client_kwargs()) as client:
+            with httpx.Client(timeout=timeout, **_client_kwargs()) as client:
                 resp = client.post(url, headers=headers, json=payload)
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             last_exc = exc
-            if attempt < 2:
-                time.sleep(_retry_base() * (2 ** attempt))
+            log_warn(f"gemini call fail model={model_name} "
+                     f"attempt={attempt + 1} "
+                     f"elapsed_s={round(time.monotonic() - call_started, 1)} "
+                     f"error={type(exc).__name__}")
+            if attempt < 2 and time.monotonic() < deadline:
+                time.sleep(min(_retry_base() * (2 ** attempt),
+                               max(0.0, deadline - time.monotonic())))
                 continue
             raise GeminiError("Network error — Gemini tak pahunch nahi paya. Internet check karke dobara try karo.")
+        log_stage(f"gemini call end model={model_name} "
+                  f"attempt={attempt + 1} status={resp.status_code} "
+                  f"elapsed_s={round(time.monotonic() - call_started, 1)}")
         if resp.status_code == 429:
             raise QuotaError(QUOTA_MESSAGE)
         if resp.status_code >= 500:
-            if attempt < 2:
-                time.sleep(_retry_base() * (2 ** attempt))
+            if attempt < 2 and time.monotonic() < deadline:
+                time.sleep(min(_retry_base() * (2 ** attempt),
+                               max(0.0, deadline - time.monotonic())))
                 continue
             raise GeminiError(_api_error_message(resp))
         if resp.status_code != 200:
@@ -483,6 +530,9 @@ def ocr_translate_pages(entries: list, api_key: str, model: str,
         return {}, {}
     settings = settings or {}
     pacer = pacer or RatePacer(model, settings)
+    batch_started = time.monotonic()
+    log_stage(f"gemini batch start pages={[e['key'] for e in entries]} "
+              f"model={model}")
     if len(entries) == 1:
         try:
             return {entries[0]["key"]: _single_call(
@@ -525,6 +575,15 @@ def ocr_translate_pages(entries: list, api_key: str, model: str,
     for entry in entries:
         if entry["key"] in results:
             continue
+        if time.monotonic() - batch_started > _gemini_deadline_s():
+            # Batch kul 5 minute se zyada atka: baki page saaf timeout
+            # error ke saath fail, ho gaye page bache rahenge.
+            log_warn(f"gemini batch deadline paar page={entry['key']} "
+                     f"elapsed_s={round(time.monotonic() - batch_started, 1)}")
+            errors[entry["key"]] = GeminiError(
+                "Page-batch 5 minute se zyada atka raha, isliye ye page "
+                "rok diya. Process dabakar resume karo.")
+            continue
         try:
             results[entry["key"]] = _single_call(
                 entry, api_key, model, settings, glossary, pacer)
@@ -533,6 +592,9 @@ def ocr_translate_pages(entries: list, api_key: str, model: str,
             raise
         except GeminiError as exc:
             errors[entry["key"]] = exc
+    log_stage(f"gemini batch end ok={sorted(results)} "
+              f"errors={sorted(errors)} "
+              f"elapsed_s={round(time.monotonic() - batch_started, 1)}")
     return results, errors
 
 
