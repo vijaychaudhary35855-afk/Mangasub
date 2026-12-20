@@ -19,15 +19,24 @@ from pathlib import Path
 try:
     # Ek samay par ek hi bhaari model: RapidOCR, bubble detector aur
     # MI-GAN inpaint teeno ek hi lock saajha karte hain (512MB RAM).
+    from services import bubble_detector as _bubble
     from services.bubble_detector import MODEL_LOCK as _lock
+    from services import runtime_guard as _runtime
 except ImportError:
     try:
+        import bubble_detector as _bubble  # type: ignore
         from bubble_detector import MODEL_LOCK as _lock  # type: ignore
+        import runtime_guard as _runtime  # type: ignore
     except ImportError:
+        _bubble = None
+        _runtime = None
         _lock = threading.Lock()
 
 _engine = None
 _engine_failed = False
+# Render par engine load se pehle itni khaali RAM pakki karo, warna
+# OCR chhodo (Gemini box + panel_safe fallback) — instance na mare.
+_RENDER_MIN_FREE_MB = 150.0
 
 
 def _enabled(settings: dict) -> bool:
@@ -40,11 +49,17 @@ def _get_engine():
     global _engine, _engine_failed
     if _engine is not None or _engine_failed:
         return _engine
+    if (_runtime is not None and _runtime.is_render()
+            and _bubble is not None
+            and not _bubble.enough_ram(_RENDER_MIN_FREE_MB)):
+        # RAM kam: is baar OCR chhodo, permanent band nahi — RAM khaali
+        # ho to agle page par engine load ho jayega.
+        return None
     try:
         from rapidocr_onnxruntime import RapidOCR
         _engine = RapidOCR()
     except Exception:
-        _engine_failed = True
+        _engine_failed = True  # load fail = is process me band
         _engine = None
     return _engine
 
