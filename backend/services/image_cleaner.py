@@ -95,6 +95,12 @@ def clean_image(input_path: Path, output_path: Path, regions: list) -> Path:
             line_h = max(10.0, (ty2 - ty1) / 2.0)
         crop_gray = gray[y1:y2, x1:x2]
         mask = _letter_mask(crop_gray, line_h)
+        if bubble and region.get("bubble_shape") == "ellipse":
+            # oval ke kone border ke paas hain — mask ko ande ke andar bandho
+            yy, xx = np.mgrid[y1:y2, x1:x2]
+            cx, cy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+            rx, ry = max(1.0, (bx2 - bx1) / 2.0 * 0.94), max(1.0, (by2 - by1) / 2.0 * 0.94)
+            mask[((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 > 1.0] = 0
         if not mask.any():
             continue
         # Bubble ke andar ke background ka rang/texture napo
