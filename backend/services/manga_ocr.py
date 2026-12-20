@@ -19,8 +19,18 @@ from pathlib import Path
 from PIL import Image
 
 from models.schemas import normalize_region
-from services import ocr_boxes, panel_safe, pdf_processor, storage, translator
+from services import (ocr_boxes, panel_safe, pdf_processor, runtime_guard,
+                      storage, translator)
+from services.runtime_guard import log_stage, log_warn
 from services.translator import ConfigError, GeminiError, QuotaError
+
+
+def _ocr_workers(page_count: int) -> int:
+    """RapidOCR worker: Render (512MB) par 1 (serial) — 3 parallel page
+    image + engine RAM bhar dete the. Laptop par 3 tak overlap."""
+    if runtime_guard.is_render():
+        return 1
+    return min(3, max(1, page_count))
 
 CONTEXT_BUDGET_CHARS = 1600  # ~400 token; history+summary isse zyada nahi
 
@@ -446,7 +456,11 @@ def ocr_pages_batch(project: dict, pages: list, settings: dict,
         (manhwa if long_strip else normal).append((page_no, image_path))
 
     # RapidOCR thread me shuru karo — Gemini wait ke saath overlap chalega
-    ocr_pool = ThreadPoolExecutor(max_workers=min(3, max(1, len(normal))),
+    # (Render par serial 1 worker, RAM guard; engine lock pehle se hai)
+    log_stage(f"ocr batch start pages={[n for n, _ in normal]} "
+              f"rapidocr_workers={_ocr_workers(len(normal))} "
+              f"manhwa={[n for n, _ in manhwa]}")
+    ocr_pool = ThreadPoolExecutor(max_workers=_ocr_workers(len(normal)),
                                   thread_name_prefix="mangasub-rapidocr")
     ocr_futures = {page_no: ocr_pool.submit(
         ocr_boxes.detect_lines, image_path, settings)
@@ -494,7 +508,11 @@ def ocr_pages_batch(project: dict, pages: list, settings: dict,
                 if lines is None:
                     try:
                         lines = ocr_futures[page_no].result(timeout=30)
-                    except Exception:
+                    except Exception as exc:
+                        # OCR timeout/fail par aage badho — Gemini box +
+                        # panel_safe se kaam chalega, page nahi atkega.
+                        log_warn(f"rapidocr timeout/fail page={page_no} "
+                                 f"error={type(exc).__name__} — aage badhe")
                         lines = []
                 regions = _finalize_regions(
                     results[page_no], image_path, settings, ocr_lines=lines)
