@@ -20,6 +20,7 @@ def _get_project_or_404(project_id: str) -> dict:
     project = storage.load_project(project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="Project nahi mila.")
+    storage.ensure_project_files(project_id)
     return project
 
 
@@ -103,6 +104,7 @@ async def create_project(file: UploadFile = File(...), dpi: Optional[int] = Form
     }
     processing._refresh_counts(project)
     storage.save_project(project)
+    storage.sync_project_files(project_id)
     pdf_processor.render_all_background(pdf_path, pdir / "pages", len(pages), use_dpi)
     return _full(project)
 
@@ -127,6 +129,7 @@ def get_project(project_id: str):
 def delete_project(project_id: str):
     _get_project_or_404(project_id)
     processing.request_cancel(project_id)
+    storage.delete_project_state(project_id)
     shutil.rmtree(storage.project_dir(project_id), ignore_errors=True)
     return {"ok": True}
 
@@ -179,6 +182,7 @@ def put_regions(project_id: str, page_no: int, body: RegionsIn):
         project["status"] = "completed"
     processing._refresh_counts(project)
     storage.save_project(project)
+    storage.sync_page_files(project_id, page_no)
     return page
 
 
@@ -206,6 +210,7 @@ def retranslate_region(project_id: str, page_no: int, region_id: str):
     page["error"] = None
     processing._refresh_counts(project)
     storage.save_project(project)
+    storage.sync_page_files(project_id, page_no)
     return next(r for r in regions if r["id"] == region_id)
 
 
