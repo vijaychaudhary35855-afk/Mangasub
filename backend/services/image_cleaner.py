@@ -31,7 +31,9 @@ except ImportError:  # seedha module ke roop me chale to
         inpaint_model = None  # type: ignore
 
 try:
-    cv2.setNumThreads(2)
+    import os as _os
+    # Render (512MB, kam CPU) par cv2 ek hi thread — RAM/CPU halka.
+    cv2.setNumThreads(1 if _os.environ.get("RENDER") else 2)
 except Exception:
     pass
 
