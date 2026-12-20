@@ -15,6 +15,8 @@ class SettingsIn(BaseModel):
     dpi: int = 200
     confidence_threshold: float = 0.7
     preserve_sfx: bool = True
+    translate_sfx: bool = False
+    ocr_refine: bool = True
     auto_translate: bool = True
     manual_review: bool = False
 
@@ -51,6 +53,18 @@ class RegionIn(BaseModel):
     italic: bool = False
     alignment: Optional[str] = None
     overflow: bool = False
+    # prompt wala JSON format + panel-safe jaankari
+    translated_text: Optional[str] = None
+    type: Optional[str] = None
+    x: Optional[float] = None
+    y: Optional[float] = None
+    width: Optional[float] = None
+    height: Optional[float] = None
+    ocr_text: str = ""
+    ocr_confidence: Optional[float] = None
+    line_height: Optional[float] = None
+    bubble_shape: str = "rect"
+    safe_clean: Optional[bool] = None
 
 
 class RegionsIn(BaseModel):
@@ -87,6 +101,16 @@ def normalize_region(raw: Any, index: int = 0, settings: Optional[dict] = None) 
     if hasattr(raw, "model_dump"):
         raw = raw.model_dump()
     raw = dict(raw or {})
+    if not raw.get("translation") and raw.get("translated_text"):
+        raw["translation"] = raw["translated_text"]
+    if raw.get("type") and not raw.get("region_type"):
+        t = str(raw["type"]).lower()
+        raw["region_type"] = {"speech_bubble": "dialogue", "thought_bubble": "thought",
+                              "narration_box": "narration"}.get(t, t)
+    if not raw.get("bbox") and raw.get("x") is not None:
+        raw["bbox"] = [raw.get("x", 0), raw.get("y", 0),
+                       float(raw.get("x", 0)) + float(raw.get("width", 0)),
+                       float(raw.get("y", 0)) + float(raw.get("height", 0))]
     bbox = normalize_bbox(raw.get("bbox"))
     bubble = normalize_bbox(raw.get("bubble_bbox") or bbox)
     polygon = raw.get("polygon")
@@ -122,8 +146,11 @@ def normalize_region(raw: Any, index: int = 0, settings: Optional[dict] = None) 
     if threshold > 1:  # allow 0-100 style values
         threshold = threshold / 100.0
     preserve = bool(raw.get("preserve_original", False))
-    if rtype == "sfx" and settings.get("preserve_sfx", True):
+    if rtype == "sfx" and settings.get("preserve_sfx", True) \
+            and not settings.get("translate_sfx", False):
         preserve = True
+    if rtype == "sfx" and settings.get("translate_sfx", False):
+        preserve = False
     font_pct = raw.get("font_size_pct")
     if font_pct is None:
         font_pct = settings.get("font_size_pct", 100)
@@ -147,4 +174,15 @@ def normalize_region(raw: Any, index: int = 0, settings: Optional[dict] = None) 
         "italic": bool(raw.get("italic", False)),
         "alignment": alignment,
         "overflow": bool(raw.get("overflow", False)),
+        # prompt wala format (id/original/translated/x/y/width/height/type)
+        "translated_text": str(raw.get("translation") or ""),
+        "type": {"dialogue": "speech_bubble", "thought": "thought_bubble",
+                 "narration": "narration_box"}.get(rtype, rtype),
+        "x": bbox[0], "y": bbox[1],
+        "width": round(bbox[2] - bbox[0], 2), "height": round(bbox[3] - bbox[1], 2),
+        "ocr_text": str(raw.get("ocr_text") or ""),
+        "ocr_confidence": raw.get("ocr_confidence"),
+        "line_height": raw.get("line_height"),
+        "bubble_shape": raw.get("bubble_shape") or "rect",
+        "safe_clean": raw.get("safe_clean"),
     }
