@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from models.schemas import normalize_region
-from services import storage, translator
+from services import ocr_boxes, panel_safe, storage, translator
 from services.translator import ConfigError
 
 
@@ -53,6 +53,12 @@ def ocr_page(project: dict, page_no: int, image_path: Path, settings: dict) -> l
         glossary=glossary(project, page_no),
     )
     regions = [normalize_region(r, i, settings) for i, r in enumerate(raw_regions)]
+    # Pakke box: RapidOCR line se bbox tight + asal line_height
+    regions = ocr_boxes.match_regions(
+        regions, ocr_boxes.detect_lines(Path(image_path), settings))
+    # Panel suraksha: asal bubble seema, drawing par text ho to haath nahi
+    regions = panel_safe.refine_regions(Path(image_path), regions, settings)
+    regions = [normalize_region(r, i, settings) for i, r in enumerate(regions)]
     regions.sort(key=lambda r: r["reading_order"])
     for i, r in enumerate(regions):
         if not r["id"]:
