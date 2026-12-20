@@ -356,23 +356,42 @@ def project_dir(project_id: str) -> Path:
 
 
 def load_project(project_id: str) -> Optional[dict]:
+    remote = None
     if remote_enabled():
-        data = _kv_get(f"project:{project_id}")
-        if isinstance(data, dict):
-            return data
+        try:
+            data = _kv_get(f"project:{project_id}")
+            if isinstance(data, dict):
+                remote = data
+        except Exception:
+            remote = None  # Supabase atke to local copy se kaam chalao
     path = project_dir(project_id) / "state.json"
-    if not path.exists():
-        return None
-    data = _read_json(path, None)
-    return data if isinstance(data, dict) else None
+    local = _read_json(path, None) if path.exists() else None
+    if not isinstance(local, dict):
+        local = None
+    if remote is None:
+        return local
+    if local is None:
+        return remote
+    # Dono hon to naya wala (updated_at bada) — remote save fail hua ho
+    # to local aage ho sakta hai, purana remote use peeche na kheeche.
+    if str(local.get("updated_at") or "") > str(remote.get("updated_at") or ""):
+        return local
+    return remote
 
 
 def save_project(project: dict) -> dict:
+    """updated_at taaza karke save karo (yahi job heartbeat hai).
+
+    Local pehle likho, fir Supabase: remote fail ho to bhi local state
+    aur in-process cache taaza rahega. Remote error caller ko milega —
+    processing use pakad kar job chalata rehta hai, API saaf batata hai.
+    """
     with _LOCK:
         project["updated_at"] = now_iso()
-        if remote_enabled():
-            _kv_set(f"project:{project['id']}", project)
         _atomic_write_json(project_dir(project["id"]) / "state.json", project)
+        if remote_enabled():
+            _KV_CACHE[f"project:{project['id']}"] = project
+            _kv_set(f"project:{project['id']}", project)
         return project
 
 
