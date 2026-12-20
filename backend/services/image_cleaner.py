@@ -13,6 +13,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+try:
+    cv2.setNumThreads(2)  # page parallel chalte hain, CPU oversubscribe na ho
+except Exception:
+    pass
+
 
 def _norm_to_px(bbox, width, height, pad_frac=0.006):
     x1 = int(bbox[0] / 1000.0 * width)
@@ -92,7 +97,17 @@ def clean_image(input_path: Path, output_path: Path, regions: list) -> Path:
 
     result = img
     if full_mask.any():
-        result = cv2.inpaint(img, full_mask, 3, cv2.INPAINT_TELEA)
+        # Inpaint sirf mask wale hisse (union bbox + margin) par — poori
+        # badi page par nahi, yehi sabse tez padta hai.
+        ys, xs = np.where(full_mask > 0)
+        margin = 12
+        x1 = max(0, int(xs.min()) - margin)
+        x2 = min(width, int(xs.max()) + margin + 1)
+        y1 = max(0, int(ys.min()) - margin)
+        y2 = min(height, int(ys.max()) + margin + 1)
+        crop = cv2.inpaint(img[y1:y2, x1:x2], full_mask[y1:y2, x1:x2], 3, cv2.INPAINT_TELEA)
+        result = img.copy()
+        result[y1:y2, x1:x2] = crop
     for mask, x1, y1, colour in fills:
         h, w = mask.shape
         crop = result[y1:y1 + h, x1:x1 + w]
@@ -100,6 +115,6 @@ def clean_image(input_path: Path, output_path: Path, regions: list) -> Path:
         result[y1:y1 + h, x1:x1 + w] = crop
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if not cv2.imwrite(str(output_path), result):
+    if not cv2.imwrite(str(output_path), result, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
         raise ValueError(f"Cleaned image save nahi hua: {output_path}")
     return output_path
