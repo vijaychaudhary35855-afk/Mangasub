@@ -18,3 +18,16 @@ button, input, select, textarea { font: inherit; }
   .input { @apply w-full rounded-xl bg-ink/70 border border-line px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-400; }
   .label { @apply block text-xs font-semibold uppercase tracking-wide text-slate-400 mb-1; }
 }
+
+/* Light theme — header wale button se badlo, pasand save rehti hai */
+html[data-theme="light"] { color-scheme: light; }
+html[data-theme="light"] body { background: #eef1f8; color: #16203a; }
+html[data-theme="light"] .card { background: #ffffff; border-color: #d5dcee; box-shadow: 0 8px 24px rgba(30,45,90,.08); }
+html[data-theme="light"] .input { background: #f4f6fc; border-color: #ccd6ee; color: #16203a; }
+html[data-theme="light"] .btn-ghost { background: #eef1fa; border-color: #ccd6ee; color: #24335c; }
+html[data-theme="light"] .label { color: #5b6b93; }
+html[data-theme="light"] .text-slate-200, html[data-theme="light"] .text-slate-300 { color: #2b3a63 !important; }
+html[data-theme="light"] .text-slate-400, html[data-theme="light"] .text-slate-500 { color: #64739c !important; }
+html[data-theme="light"] .bg-panel2 { background-color: #e6ebf8 !important; }
+html[data-theme="light"] .border-line { border-color: #d5dcee !important; }
+html[data-theme="light"] header { background: rgba(255,255,255,.88) !important; }
