@@ -290,5 +290,90 @@ def test_stats_and_delete():
     assert not (Path(_TMP) / "projects" / pid).exists()
 
 
+def test_model_badges_and_recommendation():
+    from services.translator import annotate_model, recommended_model
+
+    best = annotate_model("models/gemini-3.8-flash")
+    assert best["badge"] == "Best (quality+speed)" and best["rank"] == 0
+    lite = annotate_model("models/gemini-3.5-flash-lite")
+    assert "Sabse fast" in lite["badge"] and lite["rank"] == 1
+    hydro = annotate_model("models/gemini-4-hydrogen")
+    assert "tez dimaag" in hydro["badge"] and hydro["rank"] == 2
+    for paid_name in ("models/gemini-3.8-carbon", "models/gemini-3.8-neon",
+                      "models/gemini-2.5-pro", "models/gemini-2.5-flash-image"):
+        m = annotate_model(paid_name)
+        assert m["paid"] is True and m["badge"] == "Paid", paid_name
+    assert recommended_model([lite, best]) == "models/gemini-3.8-flash"
+    assert recommended_model([annotate_model("models/gemini-2.5-pro"), lite]) \
+        == "models/gemini-3.5-flash-lite"
+
+
+def test_upload_fast_thumb_and_lazy_original():
+    resp = client.post(
+        "/api/projects",
+        files={"file": ("speed.pdf", make_pdf_bytes(3), "application/pdf")})
+    assert resp.status_code == 200, resp.text
+    project = resp.json()
+    assert project["dpi"] == 200  # default DPI ab 200 hai
+    pid = project["id"]
+    thumb = client.get(f"/api/projects/{pid}/pages/1/image/thumb")
+    assert thumb.status_code == 200
+    assert thumb.content[:2] == b"\xff\xd8"  # JPEG
+    assert len(thumb.content) < 200_000  # halki thumbnail
+    img = client.get(f"/api/projects/{pid}/pages/2/image/original")
+    assert img.status_code == 200 and img.content[:8] == b"\x89PNG\r\n\x1a\n"
+    STATE["speed_pid"] = pid
+
+
+def test_parallel_processing_and_quota_pause(monkeypatch):
+    from services import processing
+    from services.translator import QuotaError
+
+    resp = client.post(
+        "/api/projects",
+        files={"file": ("parallel.pdf", make_pdf_bytes(6), "application/pdf")})
+    pid = resp.json()["id"]
+
+    active = {"now": 0, "max": 0}
+    import threading as _th
+    lock = _th.Lock()
+
+    def slow_ocr(project, page_no, image_path, settings):
+        with lock:
+            active["now"] += 1
+            active["max"] = max(active["max"], active["now"])
+        time.sleep(0.3)
+        with lock:
+            active["now"] -= 1
+        return [bubble_region()]
+
+    monkeypatch.setattr(processing.manga_ocr, "ocr_page", slow_ocr)
+    t0 = time.time()
+    client.post(f"/api/projects/{pid}/process", json={"pages": None})
+    project = wait_project(pid, {"completed", "failed", "paused"}, timeout=30)
+    elapsed = time.time() - t0
+    assert project["status"] == "completed", project["error"]
+    assert active["max"] >= 2, f"parallel nahi hua: max {active['max']} page ek saath"
+    assert elapsed < 3.5, f"bahut slow: {elapsed:.2f}s"
+
+    # quota: job pause hona chahiye, key auto-shift bilkul nahi
+    resp = client.post(
+        "/api/projects",
+        files={"file": ("quota.pdf", make_pdf_bytes(6), "application/pdf")})
+    qpid = resp.json()["id"]
+
+    def quota_ocr(project, page_no, image_path, settings):
+        raise QuotaError("API limit khatam ho gayi (429 quota).")
+
+    monkeypatch.setattr(processing.manga_ocr, "ocr_page", quota_ocr)
+    client.post(f"/api/projects/{qpid}/process", json={"pages": None})
+    project = wait_project(qpid, {"paused", "failed", "completed"}, timeout=30)
+    assert project["status"] == "paused"
+    assert "limit" in (project["error"] or "")
+    statuses = [p["status"] for p in project["pages"]]
+    assert "done" not in statuses
+    assert "pending" in statuses  # bache page resume ke liye pending
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
