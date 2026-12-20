@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, errMsg, type KeysResponse, type Project, type Stats } from '../services/api'
+import { agoText, doneCount, isFailedStatus, isPausedStatus, isStuckProject, updatedAgeMs } from '../services/jobStatus'
 import { ErrorBox, Loading, PageTitle, StatusBadge } from '../components/ui'
 
 export default function Dashboard({ goTranslate, openProject, goKeys }: {
@@ -69,14 +70,25 @@ export default function Dashboard({ goTranslate, openProject, goKeys }: {
             {projects.length === 0
               ? <p className="text-sm text-slate-400">Abhi koi project nahi hai. Pehla PDF upload karo.</p>
               : <ul className="divide-y divide-line">
-                  {projects.slice(0, 8).map((p) => (
+                  {projects.slice(0, 8).map((p) => {
+                    const stuck = isStuckProject(p, Date.now())
+                    const age = updatedAgeMs(p, Date.now())
+                    return (
                     <li key={p.id} className="py-3 flex flex-wrap items-center gap-3">
                       <button className="font-semibold text-left hover:text-violet-300 break-all" onClick={() => openProject(p.id)}>{p.name}</button>
-                      <span className="text-xs text-slate-400">{p.total_pages} pages</span>
+                      <span className="text-xs text-slate-400">{doneCount(p)}/{p.total_pages} pages taiyaar</span>
                       <StatusBadge status={p.status} />
+                      {stuck && (
+                        <span className="text-xs font-bold text-red-300">
+                          Atka lag raha hai{age !== null ? ` (aakhri update ${agoText(age)})` : ''} — khol kar Resume dabao
+                        </span>
+                      )}
+                      {!stuck && isPausedStatus(p.status) && <span className="text-xs font-bold text-amber-300">Ruka hai — khol kar Resume dabao</span>}
+                      {!stuck && isFailedStatus(p.status) && <span className="text-xs font-bold text-red-300">Fail — khol kar dobara process karo</span>}
                       <button className="btn-ghost !py-1 ml-auto" onClick={() => openProject(p.id)}>Kholo</button>
                     </li>
-                  ))}
+                    )
+                  })}
                 </ul>}
           </div>
         </div>
