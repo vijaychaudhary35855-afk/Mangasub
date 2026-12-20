@@ -2,6 +2,19 @@ import { useEffect, useState } from 'react'
 import { api, errMsg, type KeySlot, type ModelInfo } from '../services/api'
 import { ErrorBox, Loading, OkBox, PageTitle } from '../components/ui'
 
+// Backend badge na de to naam se andaza (purana backend ho tab ke liye)
+function badgeOf(m: ModelInfo): string {
+  if (m.badge) return m.badge
+  const n = m.name.toLowerCase()
+  if (/(^|[-_])(carbon|neon|pro|image)([-_0-9]|$)/.test(n)) return 'Paid'
+  if (n.includes('gemini-3.8-flash') && !n.includes('lite')) return 'Best (quality+speed)'
+  if (n.includes('flash-lite')) return 'Sabse fast, zyada page ke liye'
+  if (n.includes('hydrogen')) return 'Sabse tez dimaag, slow ho sakta hai'
+  if (n.includes('flash')) return 'Fast, achha balance'
+  return ''
+}
+const isPaid = (m: ModelInfo) => m.paid ?? badgeOf(m) === 'Paid'
+
 export default function ApiSettings() {
   const [slots, setSlots] = useState<KeySlot[]>([])
   const [activeSlot, setActiveSlot] = useState<number | null>(null)
@@ -22,7 +35,11 @@ export default function ApiSettings() {
     } catch (e) { setError(errMsg(e)) }
     finally { setLoading(false) }
   }
-  useEffect(() => { void load() }, [])
+  useEffect(() => {
+    // Page khulte hi backend ko jaga do (so raha ho to 502 na aaye)
+    void api.health().catch(() => undefined)
+    void load()
+  }, [])
 
   async function run(key: string, fn: () => Promise<void>) {
     setBusy(key); setError(''); setOk('')
@@ -39,7 +56,7 @@ export default function ApiSettings() {
           <p>Key save hone ke baad <b>kabhi wapas nahi dikhegi</b> — sirf masked (chhupa hua) roop dikhega. Key kisi ke saath share mat karo.</p>
         </div>
 
-        {loading ? <Loading /> : (
+        {loading ? <Loading text="Backend jaag raha hai, thoda ruko…" /> : (
           <div className="grid lg:grid-cols-2 gap-4">
             {slots.map((s) => {
               const isActive = s.active || s.slot === activeSlot
@@ -71,7 +88,13 @@ export default function ApiSettings() {
                     <button className="btn-ghost" disabled={!!busy || !s.configured}
                       onClick={() => void run(`test${s.slot}`, async () => {
                         const r = await api.testKey(s.slot)
-                        if (r.ok) { setModels({ ...models, [s.slot]: r.models }); setOk(`Slot ${s.slot} test pass — ${r.models.length} models mile. Neeche se model chuno.`) }
+                        if (r.ok) {
+                          setModels({ ...models, [s.slot]: r.models })
+                          setOk(r.auto_set_model
+                            ? `Slot ${s.slot} test pass — ${r.models.length} models mile. Best model khud set kar diya: ${r.auto_set_model}. Chaaho to neeche se badal lo.`
+                            : `Slot ${s.slot} test pass — ${r.models.length} models mile. Neeche se model chuno, upar wale recommended hain.`)
+                          await load()
+                        }
                         else setError(`Slot ${s.slot} test fail: ${r.error}`)
                       })}>
                       {busy === `test${s.slot}` ? 'Test ho raha hai…' : 'Test Karo — Models Lao'}</button>
@@ -83,13 +106,27 @@ export default function ApiSettings() {
                   </div>
 
                   {(models[s.slot]?.length ?? 0) > 0 && (
-                    <div>
-                      <label className="label">Model Chuno ({models[s.slot].length} models)</label>
+                    <div className="space-y-2">
+                      <label className="label">Model Chuno ({models[s.slot].length} models) — upar wale recommended</label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {models[s.slot].filter((m) => badgeOf(m) && !isPaid(m)).slice(0, 4).map((m) => (
+                          <button key={m.name} disabled={!!busy} title={m.name}
+                            className={`rounded-full border px-2 py-0.5 text-[11px] font-bold ${s.model === m.name ? 'border-violet-400 bg-violet-500/25 text-violet-100' : 'border-sky-500/40 bg-sky-500/10 text-sky-100'}`}
+                            onClick={() => void run(`model${s.slot}`, async () => { await api.putModel(s.slot, m.name); setOk(`Slot ${s.slot} ka model set ho gaya: ${m.name}`); await load() })}>
+                            ★ {m.name.replace('models/', '')} — {badgeOf(m)}
+                          </button>
+                        ))}
+                      </div>
                       <select className="input" value={s.model ?? ''} disabled={!!busy}
                         onChange={(e) => { const m = e.target.value; if (m) void run(`model${s.slot}`, async () => { await api.putModel(s.slot, m); setOk(`Slot ${s.slot} ka model set ho gaya: ${m}`); await load() }) }}>
                         <option value="">— Model chuno —</option>
-                        {models[s.slot].map((m) => <option key={m.name} value={m.name}>{m.display_name} ({m.name})</option>)}
+                        {models[s.slot].map((m) => (
+                          <option key={m.name} value={m.name}>
+                            {badgeOf(m) ? `★ ${badgeOf(m)} — ` : ''}{m.display_name} ({m.name})
+                          </option>
+                        ))}
                       </select>
+                      <p className="text-xs text-slate-400">Paid likha model free key par nahi chalega. Zyada page ek saath karne hon to flash-lite sabse fast rahega, quality ke liye 3.8-flash best hai.</p>
                     </div>
                   )}
                 </div>
