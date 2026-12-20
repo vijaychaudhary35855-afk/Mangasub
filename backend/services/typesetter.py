@@ -171,5 +171,5 @@ def typeset_image(cleaned_path: Path, output_path: Path, regions: list, settings
             draw.text((lx, start_y + i * line_h), line, font=font, fill=color)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(str(output_path), "PNG")
+    img.save(str(output_path), "PNG", compress_level=1)
     return regions
