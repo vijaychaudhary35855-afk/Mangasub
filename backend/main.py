@@ -2,11 +2,17 @@
 
     python -m uvicorn main:app --port 8000
 """
+import logging
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api import keys_routes, projects_routes, settings_routes
-from services import storage
+from services import processing, runtime_guard, storage
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
 app = FastAPI(title="MangaSub API")
 
@@ -31,6 +37,13 @@ app.include_router(projects_routes.router)
 
 # make sure storage dirs exist on startup
 storage.storage_root()
+
+# Restart par atka "processing" job khud resume ho: watchdog startup par
+# turant check karta hai, fir har 2 minute. Done page skip hote hain.
+runtime_guard.log_stage(
+    f"backend start render={runtime_guard.is_render()} "
+    f"finish_workers={processing._concurrency()}")
+processing.start_watchdog()
 
 
 if __name__ == "__main__":
