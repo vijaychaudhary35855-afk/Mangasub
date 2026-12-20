@@ -9,3 +9,4 @@ numpy>=1.26
 cryptography>=42
 pytest>=8.0
 rapidocr-onnxruntime>=1.4
+onnxruntime>=1.17
