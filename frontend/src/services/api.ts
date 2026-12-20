@@ -9,6 +9,8 @@ export interface Settings {
   dpi: number
   confidence_threshold: number
   preserve_sfx: boolean
+  translate_sfx: boolean
+  ocr_refine: boolean
   auto_translate: boolean
   manual_review: boolean
 }
@@ -41,6 +43,10 @@ export interface Region {
   italic?: boolean
   alignment?: string
   overflow?: boolean
+  ocr_text?: string
+  ocr_confidence?: number | null
+  bubble_shape?: string
+  safe_clean?: boolean | null
 }
 
 export interface PageInfo {
