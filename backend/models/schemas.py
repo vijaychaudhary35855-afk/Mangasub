@@ -12,7 +12,7 @@ class SettingsIn(BaseModel):
     font_size_pct: float = 100
     text_color: str = "#111111"
     alignment: str = "center"
-    dpi: int = 250
+    dpi: int = 200
     confidence_threshold: float = 0.7
     preserve_sfx: bool = True
     auto_translate: bool = True
