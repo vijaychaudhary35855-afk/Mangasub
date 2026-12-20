@@ -9,7 +9,7 @@ from typing import Optional
 from fastapi import APIRouter, Body, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
-from models.schemas import ProcessIn, RegionsIn, clamp, normalize_region
+from models.schemas import GlossaryIn, ProcessIn, RegionsIn, clamp, normalize_region
 from services import manga_ocr, pdf_exporter, pdf_processor, processing, storage, translator
 from services.translator import GeminiError
 
@@ -125,6 +125,27 @@ def get_project(project_id: str):
     return _full(_get_project_or_404(project_id))
 
 
+def _glossary_response(project_id: str, entries: list) -> dict:
+    return {"project_id": project_id,
+            "glossary": storage.glossary_text(entries),
+            "entries": entries}
+
+
+@router.get("/api/projects/{project_id}/glossary")
+def get_glossary(project_id: str):
+    _get_project_or_404(project_id)
+    return _glossary_response(project_id, storage.get_glossary(project_id))
+
+
+@router.put("/api/projects/{project_id}/glossary")
+def put_glossary(project_id: str, body: GlossaryIn):
+    _get_project_or_404(project_id)
+    raw = body.entries if body.entries is not None else (
+        body.glossary if body.glossary is not None else body.text)
+    entries = storage.save_glossary(project_id, raw or [])
+    return _glossary_response(project_id, entries)
+
+
 @router.delete("/api/projects/{project_id}")
 def delete_project(project_id: str):
     _get_project_or_404(project_id)
@@ -173,8 +194,11 @@ def put_regions(project_id: str, page_no: int, body: RegionsIn):
     project = _get_project_or_404(project_id)
     page = _get_page_or_404(project, page_no)
     settings = storage.get_settings()
+    old_regions = page.get("regions", [])
     regions = processing.retypeset_page(
         project, page_no, [r.model_dump() for r in body.regions], settings)
+    # Naam/translation edit hua ho to glossary khud update ho jaye
+    manga_ocr.learn_glossary_from_edit(project_id, old_regions, regions)
     page["regions"] = regions
     page["status"] = "done"
     page["error"] = None
@@ -200,7 +224,9 @@ def retranslate_region(project_id: str, page_no: int, region_id: str):
         api_key, model = manga_ocr.require_active_key_model()
         context = manga_ocr.previous_context(project, page_no)
         new_translation = translator.retranslate_text(
-            region["original_text"], api_key, model, settings, context=context)
+            region["original_text"], api_key, model, settings, context=context,
+            glossary=manga_ocr.glossary(project, page_no,
+                                         region["original_text"]))
     except GeminiError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     region["translation"] = new_translation
