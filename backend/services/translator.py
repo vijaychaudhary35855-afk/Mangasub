@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -66,7 +67,13 @@ class GeminiError(Exception):
 
 
 class QuotaError(GeminiError):
-    pass
+    """429 quota. partial_results me us batch ke ho gaye page mil sakte
+    hain (multi-page me kuch page aa gaye, retry par limit lagi) — caller
+    unhe bacha le, baki pause. Key auto-shift kabhi nahi hota."""
+
+    def __init__(self, message=QUOTA_MESSAGE, partial_results=None):
+        super().__init__(message)
+        self.partial_results = partial_results or {}
 
 
 class ConfigError(GeminiError):
@@ -81,6 +88,106 @@ def _retry_base() -> float:
         return 1.0
 
 
+# ------------------------------------------------------------ rate pacing
+def _model_kind(model: str) -> str:
+    n = (model or "").lower().replace("models/", "")
+    if "flash-lite" in n or n.endswith("-lite"):
+        return "lite"
+    if "hydrogen" in n:
+        return "hydrogen"
+    if "flash" in n:
+        return "flash"
+    return "other"
+
+
+def pacing_gap_seconds(model: str, settings: dict = None) -> float:
+    """Call shuru hone ke beech ka kam-se-kam gap (free RPM ke hisaab se).
+
+    Lite ~4.5s, Flash/Hydrogen ~12s. Setting rate_pacing off ho to 0.
+    Default on hai taaki user ko kuch set na karna pade.
+    """
+    if settings is not None and not settings.get("rate_pacing", True):
+        return 0.0
+    if os.environ.get("MANGASUB_RATE_PACING", "1") == "0":
+        return 0.0
+    kind = _model_kind(model)
+    if kind == "lite":
+        return 4.5
+    if kind in ("flash", "hydrogen"):
+        return 12.0
+    return 6.0
+
+
+def pages_per_call_for_model(model: str, settings: dict = None) -> int:
+    """Ek Gemini call me kitne page. Setting 0 = auto (default).
+
+    Auto: Lite 2 page/call (tez, zyada page), Flash/Hydrogen 4 page/call.
+    User ne setting me ginti di ho to wahi (1-6 clamp).
+    """
+    try:
+        chosen = int((settings or {}).get("pages_per_call", 0) or 0)
+    except Exception:
+        chosen = 0
+    if chosen > 0:
+        return max(1, min(6, chosen))
+    kind = _model_kind(model)
+    if kind == "lite":
+        return 2
+    if kind in ("flash", "hydrogen"):
+        return 4
+    return 1
+
+
+class RatePacer:
+    """Thread-safe pacing: har call ka start pichhle start se gap par.
+
+    Pehli call turant jaati hai. Call khud lambi chale to agli call ko
+    extra wait nahi (gap start-se-start hai, free RPM waisa hi ginata hai).
+    """
+
+    def __init__(self, model: str = "", settings: dict = None,
+                 gap: float = None, clock=time.monotonic, sleep=time.sleep):
+        self.gap = pacing_gap_seconds(model, settings) if gap is None else float(gap)
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._next_allowed = None
+
+    def wait(self) -> float:
+        """Zaroorat ho to ruko. Kitna ruke (second), wo batao."""
+        if self.gap <= 0:
+            return 0.0
+        with self._lock:
+            now = self._clock()
+            start = now if self._next_allowed is None else max(now, self._next_allowed)
+            self._next_allowed = start + self.gap
+            delay = start - now
+        if delay > 0:
+            self._sleep(delay)
+        return delay
+
+
+_shared_pacers = {}
+_shared_pacers_lock = threading.Lock()
+
+
+def _shared_pacer(model: str, settings: dict = None) -> RatePacer:
+    """Single callon (retranslate/shorten/single page) ke liye saajha pacer."""
+    gap = pacing_gap_seconds(model, settings)
+    key = ((model or "").lower(), gap)
+    with _shared_pacers_lock:
+        pacer = _shared_pacers.get(key)
+        if pacer is None:
+            pacer = RatePacer(model, settings, gap=gap)
+            _shared_pacers[key] = pacer
+        return pacer
+
+
+def reset_pacing() -> None:
+    with _shared_pacers_lock:
+        _shared_pacers.clear()
+
+
 def _api_error_message(resp: httpx.Response) -> str:
     try:
         data = resp.json()
@@ -93,7 +200,11 @@ def _api_error_message(resp: httpx.Response) -> str:
     return f"Gemini API error ({resp.status_code})." + (f" Detail: {msg}" if msg else "")
 
 
-def _post_generate(api_key: str, model: str, payload: dict) -> dict:
+def _post_generate(api_key: str, model: str, payload: dict,
+                   settings: dict = None, pacer: RatePacer = None) -> dict:
+    # Rate pacing: batch wala pacer mile to wahi, warna saajha pacer.
+    # 429 aaye to QuotaError — caller job pause karega, key shift nahi.
+    (pacer or _shared_pacer(model, settings)).wait()
     model_name = model.strip()
     if model_name.startswith("models/"):
         model_name = model_name[len("models/"):]
@@ -139,59 +250,204 @@ def _extract_text(data: dict) -> str:
         raise GeminiError("Gemini ne khaali jawab diya. Dobara try karo.")
 
 
-def build_page_prompt(settings: dict, previous_context: str = "", glossary: str = "") -> str:
+def _page_instructions(settings: dict) -> str:
     style = STYLE_GUIDE.get(settings.get("style", "Natural"), STYLE_GUIDE["Natural"])
     translate_sfx = bool(settings.get("translate_sfx", False))
     preserve_sfx = settings.get("preserve_sfx", True) and not translate_sfx
-    prompt = f"""You are a manga OCR + translation engine. Look at this manga page image.
-
-Task:
+    return f"""Task:
 1. Detect every ENGLISH text region on the page (dialogue bubbles, thought bubbles, narration boxes, signs). Ignore Japanese text.
 2. For each region give its bounding box in normalized 0-1000 coordinates for the whole page: [x1, y1, x2, y2] where (0,0) is top-left and (1000,1000) is bottom-right. bbox should tightly cover the text itself. bubble_bbox should cover the whole speech bubble / box interior where translated text can be placed (same or larger than bbox).
 3. Transcribe the English text exactly in original_text.
 4. Translate it to Hinglish written in Roman script only (never Devanagari). Style: {style}. Keep character names as-is. Keep the emotion and length roughly similar to the original.
 5. ENGLISH sound effects (SFX like BOOM, BAM, CRASH): region_type "sfx", preserve_original {"true" if preserve_sfx else "false"}, translation = {"original_text" if preserve_sfx else "Hinglish SFX (BOOM -> DHADAM, BAM -> DHAM, CRASH -> TADAK), utna hi chhota"}. Japanese text/SFX/signs ko bilkul haath mat lagao — unhe region me shamil hi mat karo.
 6. region_type is one of: dialogue, thought, narration, sfx, sign, other.
-7. reading_order: manga reading order (right-to-left, top-to-bottom), starting at 1.
+7. reading_order: manga reading order (right-to-left, top-to-bottom), starting at 1. For a long vertical strip part, top-to-bottom.
 8. confidence: 0.0-1.0, how sure you are about the transcription and box.
-9. bold/italic: true if the original lettering looks bold/italic (shouting = bold).
+9. bold/italic: true if the original lettering looks bold/italic (shouting = bold)."""
 
-Return ONLY JSON in exactly this shape:
-{{"regions": [{{"original_text": "...", "translation": "...", "region_type": "dialogue", "bbox": [x1,y1,x2,y2], "bubble_bbox": [x1,y1,x2,y2], "reading_order": 1, "confidence": 0.95, "preserve_original": false, "bold": false, "italic": false}}]}}
-If there is no English text, return {{"regions": []}}."""
+
+_REGION_SHAPE = ('{"original_text": "...", "translation": "...", '
+                 '"region_type": "dialogue", "bbox": [x1,y1,x2,y2], '
+                 '"bubble_bbox": [x1,y1,x2,y2], "reading_order": 1, '
+                 '"confidence": 0.95, "preserve_original": false, '
+                 '"bold": false, "italic": false}')
+
+
+def _glossary_block(glossary: str) -> str:
+    if not glossary:
+        return ""
+    return ("\n\nGlossary — ye naam/shabd har page par bilkul aise hi rakho, "
+            f"badlo mat:\n{glossary[:3000]}")
+
+
+def build_page_prompt(settings: dict, previous_context: str = "", glossary: str = "") -> str:
+    prompt = ("You are a manga OCR + translation engine. "
+              "Look at this manga page image.\n\n"
+              + _page_instructions(settings)
+              + "\n\nReturn ONLY JSON in exactly this shape:\n"
+              + '{"regions": [' + _REGION_SHAPE + "]}\n"
+              + 'If there is no English text, return {"regions": []}.')
     if previous_context:
         prompt += f"\n\nPrevious page dialogue (for context, do not re-translate):\n{previous_context[:2000]}"
-    if glossary:
-        prompt += f"\n\nGlossary — keep these translations consistent:\n{glossary[:2000]}"
+    prompt += _glossary_block(glossary)
     return prompt
 
 
-def _gemini_image_b64(image_path: Path, max_px: int = 1600) -> str:
-    """Gemini ko halki JPEG bhejo: max 1600px, quality 85.
+def build_multi_page_prompt(settings: dict, entries: list, glossary: str = "") -> str:
+    """entries: [{key, label, previous_context}] — har image se pehle label."""
+    labels = ", ".join(str(e["label"]) for e in entries)
+    prompt = ("You are a manga OCR + translation engine. "
+              f"Neeche {len(entries)} manga page image hain, har image se pehle "
+              f"uska label hai ({labels}). Har page ko alag-alag padho, "
+              "ek page ka text dusre page me mat milao. Coordinates har page "
+              "ke apne 0-1000 hisaab se do.\n\n"
+              + _page_instructions(settings)
+              + "\n\nReturn ONLY JSON in exactly this shape, har page ke liye "
+              "ek entry, page number label wala hi rakho "
+              "(label PAGE 3 ho to page 3, PART 5 ho to page 5):\n"
+              + '{"pages": [{"page": <page number>, "regions": ['
+              + _REGION_SHAPE + "]}]}\n"
+              + 'Jis page par English text na ho, uske liye "regions": [] do, '
+              "page entry gayab mat karo.")
+    for e in entries:
+        ctx = (e.get("previous_context") or "").strip()
+        if ctx:
+            prompt += (f"\n\n{e['label']} se pehle wala dialogue "
+                       f"(context ke liye, dobara translate mat karo):\n{ctx[:1600]}")
+    # Glossary page-wise filtered aayi ho to har page ki alag; warna saajhi
+    per_entry = [(e["label"], e["glossary"]) for e in entries if e.get("glossary")]
+    if per_entry:
+        for label, text in per_entry:
+            prompt += (f"\n\n{label} glossary — ye naam/shabd bilkul aise hi "
+                       f"rakho:\n{text[:3000]}")
+    else:
+        prompt += _glossary_block(glossary)
+    return prompt
 
-    Poori 200dpi PNG ~2-3MB hoti hai; ye ~200-300KB reh jati hai, upload
-    aur OCR dono tez. Coordinates 0-1000 normalized hain, isliye chhoti
-    image se bubble ki jagah nahi badalti, aur 1600px par chhota text bhi
-    saaf padha jata hai.
+
+def image_params(settings: dict = None):
+    """Gemini image size/quality. Default 1280px / quality 80 (best).
+
+    gemini_image_px 1024 se neeche clamp nahi hota — usse neeche chhota
+    text miss hone lagta hai.
     """
-    with Image.open(image_path) as img:
-        img = img.convert("RGB")
+    settings = settings or {}
+    try:
+        px = int(settings.get("gemini_image_px", 1280) or 1280)
+    except Exception:
+        px = 1280
+    try:
+        quality = int(settings.get("jpeg_quality", 80) or 80)
+    except Exception:
+        quality = 80
+    return max(1024, min(2048, px)), max(50, min(95, quality))
+
+
+def _gemini_image_b64(image, max_px: int = 1280, quality: int = 80) -> str:
+    """Gemini ko halki JPEG bhejo: default max 1280px, quality 80.
+
+    image Path bhi ho sakta hai aur PIL Image bhi (manhwa tile crop).
+    Coordinates 0-1000 normalized hain, isliye chhoti image se bubble ki
+    jagah nahi badalti.
+    """
+    max_px = max(1024, min(2048, int(max_px or 1280)))
+    quality = max(50, min(95, int(quality or 80)))
+    if isinstance(image, Image.Image):
+        img = image.convert("RGB")
+        close = False
+    else:
+        img = Image.open(Path(image)).convert("RGB")
+        close = True
+    try:
         if max(img.size) > max_px:
             img.thumbnail((max_px, max_px), Image.LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, "JPEG", quality=85)
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+        img.save(buf, "JPEG", quality=quality)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    finally:
+        if close:
+            img.close()
 
 
-def ocr_translate_page(image_path: Path, api_key: str, model: str, settings: dict,
-                       previous_context: str = "", glossary: str = "") -> list:
-    """Send page image to Gemini, return raw region dicts."""
-    image_b64 = _gemini_image_b64(Path(image_path))
+def _parse_json_text(text: str):
+    text = (text or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.lower().startswith("json"):
+            text = text[4:]
+        text = text.strip()
+    return json.loads(text)
+
+
+def _regions_from_parsed(parsed):
+    if isinstance(parsed, dict):
+        regions = parsed.get("regions")
+    elif isinstance(parsed, list):
+        regions = parsed
+    else:
+        regions = None
+    return regions if isinstance(regions, list) else None
+
+
+def _parse_multi_pages(text: str, entries: list) -> dict:
+    """Multi-page jawab ko {key: regions} me todo.
+
+    Kai roop chalenge: {"pages":[{page,regions}]}, {"pages":{"1":[...]}},
+    {"1":[...]}, [{page,regions}], {"regions":[{...,page}]}.
+    Jo page jawab me nahi hai wo dict me nahi aayega — caller sirf usi
+    page ko single call se retry karega.
+    """
+    parsed = _parse_json_text(text)
+    by_page_no = {}
+    for e in entries:
+        by_page_no.setdefault(e.get("page_no", e["key"]), e["key"])
+        by_page_no.setdefault(str(e.get("page_no", e["key"])), e["key"])
+
+    def put(page_ref, regions):
+        key = by_page_no.get(page_ref, by_page_no.get(str(page_ref)))
+        if key is not None and isinstance(regions, list):
+            out[key] = regions
+
+    out = {}
+    pages = parsed.get("pages") if isinstance(parsed, dict) else parsed
+    if isinstance(pages, list):
+        for item in pages:
+            if isinstance(item, dict):
+                put(item.get("page", item.get("page_no")),
+                    item.get("regions"))
+    elif isinstance(pages, dict):
+        for page_ref, value in pages.items():
+            put(page_ref, value.get("regions") if isinstance(value, dict) else value)
+    if not out and isinstance(parsed, dict):
+        # {"1": [...], "2": [...]} ya regions par page nishaan
+        for page_ref, value in parsed.items():
+            if page_ref in ("regions",):
+                continue
+            put(page_ref, value.get("regions") if isinstance(value, dict) else value)
+        if not out and isinstance(parsed.get("regions"), list):
+            grouped = {}
+            for region in parsed["regions"]:
+                if isinstance(region, dict) and region.get("page") is not None:
+                    grouped.setdefault(region["page"], []).append(region)
+            for page_ref, regions in grouped.items():
+                put(page_ref, regions)
+    return out
+
+
+def _single_call(entry: dict, api_key: str, model: str, settings: dict,
+                 glossary: str, pacer) -> list:
+    px, quality = image_params(settings)
+    if entry.get("max_px"):
+        px = max(px, min(2048, int(entry["max_px"])))
     payload = {
         "contents": [{
             "parts": [
-                {"text": build_page_prompt(settings, previous_context, glossary)},
-                {"inline_data": {"mime_type": "image/jpeg", "data": image_b64}},
+                {"text": build_page_prompt(
+                    settings, entry.get("previous_context", ""),
+                    entry.get("glossary") or glossary)},
+                {"inline_data": {"mime_type": "image/jpeg",
+                                 "data": _gemini_image_b64(
+                                     entry["image"], px, quality)}},
             ]
         }],
         "generationConfig": {
@@ -199,30 +455,102 @@ def ocr_translate_page(image_path: Path, api_key: str, model: str, settings: dic
             "temperature": 0.2,
         },
     }
-    data = _post_generate(api_key, model, payload)
-    text = _extract_text(data)
-    if text.startswith("```"):
-        text = text.strip("`")
-        if text.lower().startswith("json"):
-            text = text[4:]
-        text = text.strip()
+    data = _post_generate(api_key, model, payload, settings=settings, pacer=pacer)
     try:
-        parsed = json.loads(text)
+        parsed = _parse_json_text(_extract_text(data))
+    except GeminiError:
+        raise
     except Exception:
         raise GeminiError("Gemini ka JSON jawab parse nahi hua. Page dobara process karo.")
-    if isinstance(parsed, dict):
-        regions = parsed.get("regions")
-    elif isinstance(parsed, list):
-        regions = parsed
-    else:
-        regions = None
-    if not isinstance(regions, list):
+    regions = _regions_from_parsed(parsed)
+    if regions is None:
         raise GeminiError("Gemini ke jawab me regions nahi mile. Page dobara process karo.")
     return regions
 
 
+def ocr_translate_pages(entries: list, api_key: str, model: str,
+                        settings: dict, glossary: str = "",
+                        pacer: RatePacer = None):
+    """Kai page ek Gemini call me. Returns (results, errors).
+
+    entries: [{key, page_no, label, image, previous_context, max_px?}]
+    results: {key: raw regions}, errors: {key: GeminiError}
+    JSON bigde ya koi page jawab me gayab ho to sirf wahi page single
+    call se retry hota hai. 429 par QuotaError uthta hai (partial_results
+    me ho gaye page) — key auto-shift bilkul nahi.
+    """
+    if not entries:
+        return {}, {}
+    settings = settings or {}
+    pacer = pacer or RatePacer(model, settings)
+    if len(entries) == 1:
+        try:
+            return {entries[0]["key"]: _single_call(
+                entries[0], api_key, model, settings, glossary, pacer)}, {}
+        except QuotaError:
+            raise
+        except GeminiError as exc:
+            return {}, {entries[0]["key"]: exc}
+
+    px, quality = image_params(settings)
+    parts = [{"text": build_multi_page_prompt(settings, entries, glossary)}]
+    for entry in entries:
+        entry_px = px
+        if entry.get("max_px"):
+            entry_px = max(px, min(2048, int(entry["max_px"])))
+        parts.append({"text": f"{entry['label']} ki image:"})
+        parts.append({"inline_data": {
+            "mime_type": "image/jpeg",
+            "data": _gemini_image_b64(entry["image"], entry_px, quality)}})
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": 0.2,
+        },
+    }
+    results = {}
+    try:
+        data = _post_generate(api_key, model, payload,
+                              settings=settings, pacer=pacer)
+        results = _parse_multi_pages(_extract_text(data), entries)
+    except QuotaError:
+        raise
+    except GeminiError:
+        results = {}  # poori multi call bigdi — har page single retry
+    except Exception:
+        results = {}  # JSON bigda — har page single retry
+
+    errors = {}
+    for entry in entries:
+        if entry["key"] in results:
+            continue
+        try:
+            results[entry["key"]] = _single_call(
+                entry, api_key, model, settings, glossary, pacer)
+        except QuotaError as exc:
+            exc.partial_results = dict(results)
+            raise
+        except GeminiError as exc:
+            errors[entry["key"]] = exc
+    return results, errors
+
+
+def ocr_translate_page(image_path: Path, api_key: str, model: str, settings: dict,
+                       previous_context: str = "", glossary: str = "",
+                       pacer: RatePacer = None) -> list:
+    """Send page image to Gemini, return raw region dicts."""
+    entry = {"key": 1, "page_no": 1, "label": "PAGE 1",
+             "image": Path(image_path), "previous_context": previous_context}
+    results, errors = ocr_translate_pages(
+        [entry], api_key, model, settings, glossary=glossary, pacer=pacer)
+    if errors:
+        raise errors[1]
+    return results[1]
+
+
 def retranslate_text(original_text: str, api_key: str, model: str, settings: dict,
-                     context: str = "") -> str:
+                     context: str = "", glossary: str = "") -> str:
     style = STYLE_GUIDE.get(settings.get("style", "Natural"), STYLE_GUIDE["Natural"])
     prompt = (
         "Translate this manga dialogue from English to Hinglish in Roman script only "
@@ -231,12 +559,14 @@ def retranslate_text(original_text: str, api_key: str, model: str, settings: dic
     )
     if context:
         prompt += f"Context: {context[:1000]}\n"
+    if glossary:
+        prompt += f"Glossary — ye naam/shabd aise hi rakho:\n{glossary[:2000]}\n"
     prompt += f"Text: {original_text}"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.3},
     }
-    data = _post_generate(api_key, model, payload)
+    data = _post_generate(api_key, model, payload, settings=settings)
     text = _extract_text(data).strip().strip('"')
     if not text:
         raise GeminiError("Gemini ne khaali translation diya.")
@@ -244,7 +574,7 @@ def retranslate_text(original_text: str, api_key: str, model: str, settings: dic
 
 
 def shorten_text(translation: str, api_key: str, model: str, settings: dict,
-                 max_chars: int) -> str:
+                 max_chars: int, pacer: RatePacer = None) -> str:
     """Bubble me fit na ho to wahi baat chhote shabdon me (ek hi koshish)."""
     style = STYLE_GUIDE.get(settings.get("style", "Natural"), STYLE_GUIDE["Natural"])
     prompt = (
@@ -254,7 +584,7 @@ def shorten_text(translation: str, api_key: str, model: str, settings: dict,
         f"Text: {translation}")
     payload = {"contents": [{"parts": [{"text": prompt}]}],
                "generationConfig": {"temperature": 0.3}}
-    data = _post_generate(api_key, model, payload)
+    data = _post_generate(api_key, model, payload, settings=settings, pacer=pacer)
     text = _extract_text(data).strip().strip('"')
     return text or translation
 
@@ -289,18 +619,20 @@ def list_models(api_key: str) -> list:
 def annotate_model(name: str, display_name: str = "") -> dict:
     """Model par recommendation badge / paid nishaan lagao.
 
-    rank: 0 best, 1 sabse fast, 2 tez dimaag, 3 aam flash, 4 baki, 9 paid.
+    rank: 0 Flash-Lite (roz ka best, default salah), 1 gemini-3.8-flash
+    (quality/mushkil page), 2 Hydrogen (tez dimaag, slow), 3 aam flash,
+    4 baki, 9 paid (sabse neeche).
     """
     n = (name or "").lower().replace("models/", "")
     badge, rank, paid = "", 4, False
     if re.search(r"(^|[-_])(carbon|neon|pro|image)([-_0-9]|$)", n):
         badge, rank, paid = "Paid", 9, True
-    elif "gemini-3.8-flash" in n and "lite" not in n:
-        badge, rank = "Best (quality+speed)", 0
-    elif "flash-lite" in n:
-        badge, rank = "Sabse fast, zyada page ke liye", 1
-    elif "gemini-4-hydrogen" in n or "hydrogen" in n:
-        badge, rank = "Sabse tez dimaag, slow ho sakta hai", 2
+    elif "flash-lite" in n or n.endswith("-lite"):
+        badge, rank = "Roz ka best (fast, zyada page)", 0
+    elif "gemini-3.8-flash" in n:
+        badge, rank = "Quality/mushkil page", 1
+    elif "hydrogen" in n:
+        badge, rank = "Tez dimaag, slow", 2
     elif "flash" in n:
         badge, rank = "Fast, achha balance", 3
     return {
@@ -314,13 +646,14 @@ def annotate_model(name: str, display_name: str = "") -> dict:
 
 
 def recommended_model(models: list):
-    """Default chunav: 3.8-flash, warna flash-lite, warna pehla non-paid."""
-    for m in models or []:
-        if m.get("rank") == 0:
-            return m["name"]
-    for m in models or []:
-        if m.get("rank") == 1:
-            return m["name"]
+    """Naya default salah: Flash-Lite, warna 3.8-flash, warna Hydrogen,
+    warna pehla non-paid. Ye sirf salah hai — user ka pehle se chuna
+    model isse zabardasti nahi badalta (keys_routes sirf khaali slot
+    par auto-set karta hai)."""
+    for wanted_rank in (0, 1, 2, 3):
+        for m in models or []:
+            if m.get("rank") == wanted_rank and not m.get("paid"):
+                return m["name"]
     for m in models or []:
         if not m.get("paid"):
             return m["name"]
