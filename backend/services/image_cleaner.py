@@ -6,8 +6,13 @@ Panel-safe niyam:
 - Sirf akshar jaise component mitein: unchai asal line_height ke aas-paas,
   lambi patli line (panel/bubble border, baal, drawing line) reject,
   bahut bada component (chehra/drawing) reject.
-- Flat bubble me background rang se bharo; textured par sirf akshar ke
-  stroke par halka inpaint (radius 2). Safed dabba kabhi nahi.
+- Saade (ek-rang) bubble me solid fill shortcut: background rang bharo,
+  model chalao hi mat. Safed dabba kabhi nahi — rang asal bubble se
+  nap kar liya jata hai.
+- Drawing/screentone (textured) par mask 2px bada karke chhote crop
+  (zyada se zyada 512px) me MI-GAN inpaint model; model ke pixel sirf
+  mask ke andar hi lagte hain, bahar ki drawing/border chhuta nahi.
+  Model fail/band/RAM-kam ho to OpenCV inpaint fallback, wahi crop.
 - safe_clean False / preserve_original wala region chhua hi nahi jata.
 """
 from __future__ import annotations
@@ -16,6 +21,14 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+try:
+    from services import inpaint_model
+except ImportError:  # seedha module ke roop me chale to
+    try:
+        import inpaint_model  # type: ignore
+    except ImportError:
+        inpaint_model = None  # type: ignore
 
 try:
     cv2.setNumThreads(2)
@@ -42,9 +55,20 @@ def _letter_mask(crop_gray: np.ndarray, line_h_px: float) -> np.ndarray:
     raw = cv2.bitwise_and(adaptive, dark)
     mask = np.zeros_like(raw)
     num, labels, stats, _ = cv2.connectedComponentsWithStats(raw, connectivity=8)
+    # Har component ka ausat rang: screentone ke gray dot akshar nahi hain
+    flat_labels = labels.ravel()
+    counts = np.bincount(flat_labels, minlength=num)
+    sums = np.bincount(flat_labels, weights=crop_gray.ravel().astype(np.float64),
+                       minlength=num)
+    means = sums / np.maximum(counts, 1)
     for lab in range(1, num):
         x, y, cw, ch, area = stats[lab]
         if ch < 3 or area < 3:
+            continue
+        # Chhota gray gola = screentone dot, akshar nahi (kaala chhota
+        # nishaan jaise '.' ya "'" bacha rahega, wo akshar ka hissa hai)
+        if (ch < 0.16 * line_h_px and cw < 0.16 * line_h_px
+                and means[lab] > 100):
             continue
         # lambi patli line = panel/bubble border ya drawing line, akshar nahi
         if cw > 3.2 * ch and ch < 0.35 * line_h_px:
@@ -59,19 +83,56 @@ def _letter_mask(crop_gray: np.ndarray, line_h_px: float) -> np.ndarray:
         if touches and (cw > 0.85 * w or ch > 0.85 * h):
             continue
         mask[labels == lab] = 255
-    # akshar ke kinare ka halka gray bhi saaf ho, par sirf 1px
+    # akshar ke kinare ka halka gray bhi saaf ho (kul 2px dilation
+    # clean_image me hota hai, bubble seema ke andar band karke)
     mask = cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=1)
     return mask
 
 
-def clean_image(input_path: Path, output_path: Path, regions: list) -> Path:
+def _composite_mask_only(result, x1, y1, filled_crop, mask):
+    """filled_crop ke pixel sirf mask ke andar lagao, kinara halka ghulao."""
+    crop = result[y1:y1 + mask.shape[0], x1:x1 + mask.shape[1]]
+    alpha = cv2.GaussianBlur(mask, (5, 5), 0).astype(np.float32) / 255.0
+    alpha[mask == 0] = 0.0  # mask ke bahar ek pixel bhi nahi badlega
+    alpha = alpha[:, :, None]
+    blended = (filled_crop.astype(np.float32) * alpha
+               + crop.astype(np.float32) * (1.0 - alpha))
+    result[y1:y1 + mask.shape[0], x1:x1 + mask.shape[1]] = blended.astype(np.uint8)
+
+
+def _inpaint_region(result, bounds, mask, bubble_bounds, settings):
+    """Ek textured region ka crop-wise inpaint: MI-GAN, warna OpenCV."""
+    height, width = result.shape[:2]
+    x1, y1, x2, y2 = bounds
+    # Model ko aas-paas ka mahaul dikhao, par bubble seema se bahar nahi
+    margin = int(min(64, max(16, 0.35 * max(x2 - x1, y2 - y1))))
+    cx1, cy1 = max(0, x1 - margin), max(0, y1 - margin)
+    cx2, cy2 = min(width, x2 + margin), min(height, y2 + margin)
+    if bubble_bounds:
+        bx1, by1, bx2, by2 = bubble_bounds
+        cx1, cy1 = max(cx1, bx1 + 2), max(cy1, by1 + 2)
+        cx2, cy2 = min(cx2, bx2 - 2), min(cy2, by2 - 2)
+    crop = result[cy1:cy2, cx1:cx2].copy()
+    crop_mask = np.zeros(crop.shape[:2], dtype=np.uint8)
+    crop_mask[y1 - cy1:y2 - cy1, x1 - cx1:x2 - cx1] = mask
+
+    filled = None
+    if inpaint_model is not None and int((mask > 0).sum()) >= 200:
+        filled = inpaint_model.inpaint_crop(crop, crop_mask, settings)
+    if filled is None:  # model fail/band/RAM-kam: OpenCV fallback
+        filled = cv2.inpaint(crop, crop_mask, 3, cv2.INPAINT_TELEA)
+    _composite_mask_only(result, cx1, cy1, filled, crop_mask)
+
+
+def clean_image(input_path: Path, output_path: Path, regions: list,
+                settings: dict | None = None) -> Path:
     img = cv2.imread(str(input_path), cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError(f"Page image padh nahi paya: {input_path}")
     height, width = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     result = img.copy()
-    inpaint_mask = np.zeros((height, width), dtype=np.uint8)
+    textured_jobs = []  # (bounds, mask, bubble_bounds)
 
     for region in regions or []:
         if region.get("preserve_original") or region.get("safe_clean") is False:
@@ -83,8 +144,10 @@ def clean_image(input_path: Path, output_path: Path, regions: list) -> Path:
         x1, y1 = max(0, tx1 - pad), max(0, ty1 - pad)
         x2, y2 = min(width, tx2 + pad), min(height, ty2 + pad)
         bubble = region.get("bubble_bbox")
+        bubble_bounds = None
         if bubble:
             bx1, by1, bx2, by2 = _to_px(bubble, width, height)
+            bubble_bounds = (bx1, by1, bx2, by2)
             # bubble border se 3px door raho — border kabhi na mite
             x1, y1 = max(x1, bx1 + 3), max(y1, by1 + 3)
             x2, y2 = min(x2, bx2 - 3), min(y2, by2 - 3)
@@ -95,42 +158,57 @@ def clean_image(input_path: Path, output_path: Path, regions: list) -> Path:
             line_h = max(10.0, (ty2 - ty1) / 2.0)
         crop_gray = gray[y1:y2, x1:x2]
         mask = _letter_mask(crop_gray, line_h)
-        if bubble and region.get("bubble_shape") == "ellipse":
-            # oval ke kone border ke paas hain — mask ko ande ke andar bandho
-            yy, xx = np.mgrid[y1:y2, x1:x2]
-            cx, cy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
-            rx, ry = max(1.0, (bx2 - bx1) / 2.0 * 0.94), max(1.0, (by2 - by1) / 2.0 * 0.94)
-            mask[((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 > 1.0] = 0
+        # Mask kul 2px bada (akshar kinare saaf hon), seema ke andar band
+        mask = cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=1)
+        if bubble_bounds:
+            bx1, by1, bx2, by2 = bubble_bounds
+            # Jahan crop bubble seema ko chhuta hai wahan 2px aur door raho
+            if x1 <= bx1 + 3:
+                mask[:, :2] = 0
+            if y1 <= by1 + 3:
+                mask[:2, :] = 0
+            if x2 >= bx2 - 3:
+                mask[:, -2:] = 0
+            if y2 >= by2 - 3:
+                mask[-2:, :] = 0
+            if region.get("bubble_shape") == "ellipse":
+                # oval ke kone border ke paas hain — mask ande ke andar bandho
+                yy, xx = np.mgrid[y1:y2, x1:x2]
+                cx, cy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+                rx = max(1.0, (bx2 - bx1) / 2.0 * 0.94)
+                ry = max(1.0, (by2 - by1) / 2.0 * 0.94)
+                mask[((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 > 1.0] = 0
         if not mask.any():
             continue
-        # Bubble ke andar ke background ka rang/texture napo
-        if bubble:
-            bx1, by1, bx2, by2 = _to_px(bubble, width, height)
+        # Bubble ke andar ke background ka rang/texture napo. Akshar
+        # (bahut kaale) chhodo, par screentone ke beech wale gray ko
+        # ginna zaroori hai warna tone wali jagah bhi saadi lagti hai
+        # aur solid fill se dot pattern toot jata hai.
+        if bubble_bounds:
+            bx1, by1, bx2, by2 = bubble_bounds
             inner = gray[by1:by2, bx1:bx2]
-            bg_pixels = inner[inner > 120] if inner.size else np.array([])
+            bg_pixels = inner[inner > 80] if inner.size else np.array([])
         else:
             bg_pixels = crop_gray[mask == 0]
         flat = bg_pixels.size > 50 and float(bg_pixels.std()) < 26
         if flat:
+            # Solid fill shortcut: asal background rang, model nahi chalega
             crop = result[y1:y2, x1:x2]
-            bg_crop = img[by1:by2, bx1:bx2] if bubble else img[y1:y2, x1:x2]
-            light = bg_crop[gray[by1:by2, bx1:bx2] > 120] if bubble else bg_crop[mask == 0]
-            colour = np.median(light.reshape(-1, 3), axis=0) if light.size else np.array([255, 255, 255])
+            if bubble_bounds:
+                bg_crop = img[by1:by2, bx1:bx2]
+                light = bg_crop[gray[by1:by2, bx1:bx2] > 120]
+            else:
+                bg_crop = img[y1:y2, x1:x2]
+                light = bg_crop[mask == 0]
+            colour = (np.median(light.reshape(-1, 3), axis=0)
+                      if light.size else np.array([255, 255, 255]))
             crop[mask > 0] = colour.astype(np.uint8)
             result[y1:y2, x1:x2] = crop
         else:
-            inpaint_mask[y1:y2, x1:x2] = cv2.bitwise_or(
-                inpaint_mask[y1:y2, x1:x2], mask)
+            textured_jobs.append(((x1, y1, x2, y2), mask, bubble_bounds))
 
-    if inpaint_mask.any():
-        ys, xs = np.where(inpaint_mask > 0)
-        margin = 10
-        x1 = max(0, int(xs.min()) - margin)
-        x2 = min(width, int(xs.max()) + margin + 1)
-        y1 = max(0, int(ys.min()) - margin)
-        y2 = min(height, int(ys.max()) + margin + 1)
-        result[y1:y2, x1:x2] = cv2.inpaint(
-            result[y1:y2, x1:x2], inpaint_mask[y1:y2, x1:x2], 2, cv2.INPAINT_TELEA)
+    for bounds, mask, bubble_bounds in textured_jobs:
+        _inpaint_region(result, bounds, mask, bubble_bounds, settings)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if not cv2.imwrite(str(output_path), result, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
