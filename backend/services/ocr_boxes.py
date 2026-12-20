@@ -16,9 +16,18 @@ import re
 import threading
 from pathlib import Path
 
+try:
+    # Ek samay par ek hi bhaari model: RapidOCR, bubble detector aur
+    # MI-GAN inpaint teeno ek hi lock saajha karte hain (512MB RAM).
+    from services.bubble_detector import MODEL_LOCK as _lock
+except ImportError:
+    try:
+        from bubble_detector import MODEL_LOCK as _lock  # type: ignore
+    except ImportError:
+        _lock = threading.Lock()
+
 _engine = None
 _engine_failed = False
-_lock = threading.Lock()
 
 
 def _enabled(settings: dict) -> bool:
