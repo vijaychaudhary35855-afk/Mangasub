@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Kua Downloader - YT + Insta link, title upar, Video / Audio only download."""
-import os, re, tempfile, subprocess, json
+import os, re, tempfile, subprocess, json, urllib.request, urllib.parse
 from flask import Flask, request, jsonify, send_file, render_template_string
 
 app = Flask(__name__)
@@ -85,6 +85,16 @@ def info():
                        duration=d.get("duration"),
                        uploader=d.get("uploader"))
     except Exception as e:
+        if "youtube" in url or "youtu.be" in url:
+            try:
+                q = urllib.parse.quote(url, safe="")
+                with urllib.request.urlopen(f"https://www.youtube.com/oembed?url={q}&format=json", timeout=15) as r:
+                    d = json.loads(r.read().decode())
+                return jsonify(title=d.get("title") or "Title nahi mila", thumbnail=d.get("thumbnail_url"),
+                               duration=None, uploader=d.get("author_name"),
+                               note="YouTube cloud par download rok sakta hai, try karke dekho")
+            except Exception:
+                pass
         return jsonify(error="Title nahi mila: " + str(e)[:200]), 500
 
 @app.route("/api/download")
