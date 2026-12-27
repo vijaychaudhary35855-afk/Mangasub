@@ -57,7 +57,7 @@ CLIENTS = ["android_vr", "tv_embedded", "mediaconnect", "ios", "android", "tv", 
 def run_info(url):
     last = "Link nahi chala"
     for c in CLIENTS:
-        p = subprocess.run([YTDLP, "--extractor-args", f"youtube:player_client={c}", "--dump-single-json", "--no-playlist", url],
+        p = subprocess.run([YTDLP, "--extractor-args", f"youtube:player_client={c}", "--impersonate", "chrome", "--dump-single-json", "--no-playlist", url],
                            capture_output=True, text=True, timeout=60)
         if p.returncode == 0:
             return json.loads(p.stdout)
