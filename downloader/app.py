@@ -137,6 +137,7 @@ def run_info(url):
         if p.returncode == 0:
             return json.loads(p.stdout)
         last = p.stderr.strip().splitlines()[-1] if p.stderr.strip() else last
+        print("info fail", c, last[:250], flush=True)
     raise RuntimeError(last)
 
 @app.route("/")
@@ -198,6 +199,7 @@ def download():
             cmd += ["--extractor-args", f"youtube:player_client={c}"]
         cmd += ["--no-playlist", "-f", fmt, "--merge-output-format", "mp4", "-o", out, url]
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        print("dl", c, p.returncode, (p.stderr.strip().splitlines() or [""])[-1][:250], flush=True)
         if p.returncode == 0:
             break
     files = [os.path.join(tmp, f) for f in os.listdir(tmp) if not f.endswith(".part")]
