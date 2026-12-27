@@ -1,0 +1,21 @@
+KUA DOWNLOADER - KESE USE KARNA HAI
+====================================
+
+1. Website kholo (link Loki dega jab hosting live hogi).
+2. Apne YouTube video ya Instagram reel ka link copy karo.
+3. Link wale box me paste karo.
+4. "Title Dekho" button dabao.
+5. Upar video ka title aur photo dikhega - pakka kar lo yahi video hai.
+6. "Video Download" dabao to poora video MP4 me aayega.
+7. "Audio Only Download" dabao to sirf awaaz MP3 me aayegi.
+8. Download hone me thoda time lagega, page band mat karo.
+
+DHYAAN DO:
+- Sirf apne video/reel ke liye use karo.
+- Private video nahi aayega, login/password kabhi mat dalo.
+- Instagram kabhi-kabhi band kar deta hai, tab thodi der baad fir try karo.
+- Badi video me zyada time lagega.
+
+HOSTING:
+- Abhi tool Loki ke computer par chala kar test ho gaya hai.
+- Free hosting Render par lagega, pehli baar khulne me lagbhag 1 minute lagega kyunki free wala sota hai.
