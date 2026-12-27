@@ -53,12 +53,18 @@ function dl(kind){
 }
 </script></body></html>"""
 
+CLIENTS = ["android_vr", "tv_embedded", "mediaconnect", "ios", "android", "tv", "web_safari", "mweb"]
 def run_info(url):
-    p = subprocess.run([YTDLP] + EXTRA + ["--dump-single-json", "--no-playlist", url],
-                       capture_output=True, text=True, timeout=60)
-    if p.returncode != 0:
-        raise RuntimeError(p.stderr.strip().splitlines()[-1] if p.stderr.strip() else "Link nahi chala")
-    return json.loads(p.stdout)
+    last = "Link nahi chala"
+    for c in CLIENTS:
+        p = subprocess.run([YTDLP, "--extractor-args", f"youtube:player_client={c}", "--dump-single-json", "--no-playlist", url],
+                           capture_output=True, text=True, timeout=60)
+        if p.returncode == 0:
+            return json.loads(p.stdout)
+        last = p.stderr.strip().splitlines()[-1] if p.stderr.strip() else last
+        if "youtube" not in url and "youtu.be" not in url:
+            break
+    raise RuntimeError(last)
 
 @app.route("/")
 def home():
@@ -93,7 +99,14 @@ def download():
         cmd = [YTDLP] + EXTRA + ["--no-playlist", "-f", "ba[ext=m4a]/ba/b", "-o", out, url]
     else:
         cmd = [YTDLP] + EXTRA + ["--no-playlist", "-f", "b[ext=mp4]/b", "-o", out, url]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    p = None
+    for c in CLIENTS:
+        cmd2 = [cmd[0], "--extractor-args", f"youtube:player_client={c}"] + cmd[3:]
+        p = subprocess.run(cmd2, capture_output=True, text=True, timeout=600)
+        if p.returncode == 0:
+            break
+        if "youtube" not in url and "youtu.be" not in url:
+            break
     files = [os.path.join(tmp, f) for f in os.listdir(tmp)]
     if p.returncode != 0 or not files:
         return "Download nahi hua: " + (p.stderr.strip().splitlines()[-1] if p.stderr.strip() else "galti"), 500
