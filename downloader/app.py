@@ -121,7 +121,7 @@ function dl(kind){
 </script></body></html>"""
 
 # mweb + PO token pehle, fir baaki client
-CLIENTS = [None, "android_vr", "tv_embedded", "mweb", "ios", "android", "tv", "web_safari"]
+CLIENTS = [None, "mweb", "android_vr", "tv_embedded"]
 def is_yt(url):
     return "youtube" in url or "youtu.be" in url
 
@@ -205,6 +205,10 @@ def download():
     files = [os.path.join(tmp, f) for f in os.listdir(tmp) if not f.endswith(".part")]
     if p is None or p.returncode != 0 or not files:
         err = p.stderr.strip().splitlines()[-1] if p and p.stderr.strip() else "galti"
+        if "Sign in to confirm" in err:
+            return ("YouTube ne server ko bot bol kar rok diya hai bhai. "
+                    "Ye link Loki ko bhej do, wo download karke de dega. "
+                    "Instagram download yahin chalega."), 500
         return "Download nahi hua: " + err, 500
     f = max(files, key=os.path.getsize)
     return send_file(f, as_attachment=True, download_name=os.path.basename(f))
