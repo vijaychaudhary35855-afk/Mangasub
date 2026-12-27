@@ -1,13 +1,70 @@
 #!/usr/bin/env python3
-"""Kua Downloader - YT + Insta link, title upar, Video / Audio only download."""
-import os, re, tempfile, subprocess, json, urllib.request, urllib.parse
+"""Kua Downloader - YT + Insta link, title upar, quality chun kar Video / Audio only download.
+YouTube bot-rok ka hal: PO token provider (bgutil) saath chalaya jata hai, login/cookie nahi."""
+import os, tempfile, subprocess, json, urllib.request, urllib.parse, threading, time
 from flask import Flask, request, jsonify, send_file, render_template_string
 
+BASE = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__)
-YTDLP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "venv", "bin", "yt-dlp")
+YTDLP = os.path.join(BASE, "venv", "bin", "yt-dlp")
 if not os.path.exists(YTDLP):
     YTDLP = "yt-dlp"
-EXTRA = ["--extractor-args", "youtube:player_client=android,ios,tv,web"]
+
+def find_node():
+    for p in [os.path.join(BASE, "runtime", "node", "bin", "node"), "/usr/bin/node", "/usr/local/bin/node"]:
+        if os.path.exists(p):
+            return p
+    from shutil import which
+    return which("node")
+
+NODE = find_node()
+FFMPEG = None
+try:
+    import imageio_ffmpeg
+    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+except Exception:
+    from shutil import which
+    FFMPEG = which("ffmpeg")
+
+_pot_started = False
+def ensure_pot():
+    """PO token server (bgutil) background me chalao, agar taiyaar hai to."""
+    global _pot_started
+    if _pot_started:
+        return
+    _pot_started = True
+    main_js = os.path.join(BASE, "bgutil", "server", "build", "main.js")
+    if not NODE or not os.path.exists(main_js):
+        print("PO token server nahi mila, bina uske chalega", flush=True)
+        return
+    try:
+        urllib.request.urlopen("http://127.0.0.1:4416/ping", timeout=2)
+        return
+    except Exception:
+        pass
+    try:
+        subprocess.Popen([NODE, main_js, "--port", "4416"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(30):
+            try:
+                urllib.request.urlopen("http://127.0.0.1:4416/ping", timeout=2)
+                print("PO token server chal gaya", flush=True)
+                return
+            except Exception:
+                time.sleep(1)
+    except Exception as e:
+        print("PO token server start fail:", e, flush=True)
+
+threading.Thread(target=ensure_pot, daemon=True).start()
+
+def base_args():
+    args = []
+    deno = os.path.join(BASE, "runtime", "deno")
+    if os.path.exists(deno):
+        args += ["--js-runtimes", f"deno:{deno}"]
+    if FFMPEG:
+        args += ["--ffmpeg-location", FFMPEG]
+    return args
 
 PAGE = """<!DOCTYPE html>
 <html lang="hi"><head><meta charset="utf-8">
@@ -18,6 +75,7 @@ body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;paddin
 h1{color:#ffb300} input{width:92%;max-width:560px;padding:14px;font-size:16px;border-radius:10px;border:1px solid #444;background:#222;color:#fff}
 button{padding:14px 22px;font-size:16px;border:0;border-radius:10px;margin:8px;cursor:pointer;font-weight:700}
 #check{background:#ffb300;color:#111}.vid{background:#e53935;color:#fff}.aud{background:#43a047;color:#fff}
+.q{background:#3949ab;color:#fff;padding:12px 18px}
 #title{font-size:20px;font-weight:800;margin:18px auto;max-width:640px;line-height:1.4}
 #thumb{max-width:340px;width:90%;border-radius:12px}
 #msg{color:#ffcc80;min-height:24px}
@@ -29,8 +87,8 @@ button{padding:14px 22px;font-size:16px;border:0;border-radius:10px;margin:8px;c
 <div id="msg"></div>
 <div id="title"></div>
 <img id="thumb" style="display:none">
+<div id="qbtns"></div>
 <div id="btns" style="display:none">
-<button class="vid" onclick="dl('video')">Video Download</button>
 <button class="aud" onclick="dl('audio')">Audio Only Download</button>
 </div>
 <script>
@@ -39,13 +97,22 @@ async function check(){
   cur=document.getElementById('url').value.trim();
   if(!cur){alert('Pehle link dalo bhai');return;}
   document.getElementById('msg').textContent='Title dhoondh raha hoon...';
+  document.getElementById('qbtns').innerHTML='';
   let r=await fetch('/api/info?url='+encodeURIComponent(cur));
   let d=await r.json();
   if(d.error){document.getElementById('msg').textContent=d.error;return;}
-  document.getElementById('msg').textContent='';
+  document.getElementById('msg').textContent=d.note||'Quality chuno bhai:';
   document.getElementById('title').textContent=d.title;
   if(d.thumbnail){let t=document.getElementById('thumb');t.src=d.thumbnail;t.style.display='block';}
+  let qs=d.qualities&&d.qualities.length?d.qualities:[720,480,360];
+  let html='';
+  qs.forEach(function(q){html+='<button class="q" onclick="dlq('+q+')">'+q+'p Video</button>';});
+  document.getElementById('qbtns').innerHTML=html;
   document.getElementById('btns').style.display='block';
+}
+function dlq(q){
+  document.getElementById('msg').textContent=q+'p download ban raha hai, ruko... badi quality me time lagega';
+  window.location='/api/download?kind=video&q='+q+'&url='+encodeURIComponent(cur);
 }
 function dl(kind){
   document.getElementById('msg').textContent='Download ban raha hai, ruko...';
@@ -53,17 +120,23 @@ function dl(kind){
 }
 </script></body></html>"""
 
-CLIENTS = ["android_vr", "tv_embedded", "mediaconnect", "ios", "android", "tv", "web_safari", "mweb"]
+# mweb + PO token pehle, fir baaki client
+CLIENTS = [None, "android_vr", "tv_embedded", "mweb", "ios", "android", "tv", "web_safari"]
+def is_yt(url):
+    return "youtube" in url or "youtu.be" in url
+
 def run_info(url):
     last = "Link nahi chala"
-    for c in CLIENTS:
-        p = subprocess.run([YTDLP, "--extractor-args", f"youtube:player_client={c}", "--impersonate", "chrome", "--dump-single-json", "--no-playlist", url],
-                           capture_output=True, text=True, timeout=60)
+    clients = CLIENTS if is_yt(url) else [None]
+    for c in clients:
+        cmd = [YTDLP] + base_args()
+        if c:
+            cmd += ["--extractor-args", f"youtube:player_client={c}"]
+        cmd += ["--dump-single-json", "--no-playlist", url]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
         if p.returncode == 0:
             return json.loads(p.stdout)
         last = p.stderr.strip().splitlines()[-1] if p.stderr.strip() else last
-        if "youtube" not in url and "youtu.be" not in url:
-            break
     raise RuntimeError(last)
 
 @app.route("/")
@@ -80,19 +153,22 @@ def info():
         title = d.get("title") or ""
         if title.lower().startswith("video by") and d.get("description"):
             title = d["description"].strip().splitlines()[0][:120]
+        heights = sorted({f.get("height") for f in d.get("formats", []) if f.get("height")}, reverse=True)
+        qualities = [q for q in [1080, 720, 480, 360, 240, 144] if any(h >= q for h in heights)]
         return jsonify(title=title or "Title nahi mila",
                        thumbnail=d.get("thumbnail"),
                        duration=d.get("duration"),
-                       uploader=d.get("uploader"))
+                       uploader=d.get("uploader"),
+                       qualities=qualities)
     except Exception as e:
-        if "youtube" in url or "youtu.be" in url:
+        if is_yt(url):
             try:
                 q = urllib.parse.quote(url, safe="")
                 with urllib.request.urlopen(f"https://www.youtube.com/oembed?url={q}&format=json", timeout=15) as r:
                     d = json.loads(r.read().decode())
                 return jsonify(title=d.get("title") or "Title nahi mila", thumbnail=d.get("thumbnail_url"),
-                               duration=None, uploader=d.get("author_name"),
-                               note="YouTube cloud par download rok sakta hai, try karke dekho")
+                               duration=None, uploader=d.get("author_name"), qualities=[720, 480, 360],
+                               note="Title mila, quality chuno — download try karo")
             except Exception:
                 pass
         return jsonify(error="Title nahi mila: " + str(e)[:200]), 500
@@ -101,25 +177,33 @@ def info():
 def download():
     url = request.args.get("url", "").strip()
     kind = request.args.get("kind", "video")
+    q = request.args.get("q", "720")
+    if not q.isdigit():
+        q = "720"
     if not url.startswith("http"):
         return "Sahi link dalo bhai", 400
+    ensure_pot()
     tmp = tempfile.mkdtemp()
     out = os.path.join(tmp, "%(title).80s.%(ext)s")
     if kind == "audio":
-        cmd = [YTDLP] + EXTRA + ["--no-playlist", "-f", "ba[ext=m4a]/ba/b", "-o", out, url]
+        fmt = "ba[ext=m4a]/ba/b"
     else:
-        cmd = [YTDLP] + EXTRA + ["--no-playlist", "-f", "b[ext=mp4]/b", "-o", out, url]
+        fmt = (f"bv*[height<={q}][ext=mp4]+ba[ext=m4a]/bv*[height<={q}]+ba/"
+               f"b[height<={q}][ext=mp4]/b[height<={q}]/b")
     p = None
-    for c in CLIENTS:
-        cmd2 = [cmd[0], "--extractor-args", f"youtube:player_client={c}"] + cmd[3:]
-        p = subprocess.run(cmd2, capture_output=True, text=True, timeout=600)
+    clients = CLIENTS if is_yt(url) else [None]
+    for c in clients:
+        cmd = [YTDLP] + base_args()
+        if c:
+            cmd += ["--extractor-args", f"youtube:player_client={c}"]
+        cmd += ["--no-playlist", "-f", fmt, "--merge-output-format", "mp4", "-o", out, url]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
         if p.returncode == 0:
             break
-        if "youtube" not in url and "youtu.be" not in url:
-            break
-    files = [os.path.join(tmp, f) for f in os.listdir(tmp)]
-    if p.returncode != 0 or not files:
-        return "Download nahi hua: " + (p.stderr.strip().splitlines()[-1] if p.stderr.strip() else "galti"), 500
+    files = [os.path.join(tmp, f) for f in os.listdir(tmp) if not f.endswith(".part")]
+    if p is None or p.returncode != 0 or not files:
+        err = p.stderr.strip().splitlines()[-1] if p and p.stderr.strip() else "galti"
+        return "Download nahi hua: " + err, 500
     f = max(files, key=os.path.getsize)
     return send_file(f, as_attachment=True, download_name=os.path.basename(f))
 
