@@ -7,6 +7,7 @@ app = Flask(__name__)
 YTDLP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "venv", "bin", "yt-dlp")
 if not os.path.exists(YTDLP):
     YTDLP = "yt-dlp"
+EXTRA = ["--extractor-args", "youtube:player_client=android,ios,tv,web"]
 
 PAGE = """<!DOCTYPE html>
 <html lang="hi"><head><meta charset="utf-8">
@@ -53,7 +54,7 @@ function dl(kind){
 </script></body></html>"""
 
 def run_info(url):
-    p = subprocess.run([YTDLP, "--dump-single-json", "--no-playlist", url],
+    p = subprocess.run([YTDLP] + EXTRA + ["--dump-single-json", "--no-playlist", url],
                        capture_output=True, text=True, timeout=60)
     if p.returncode != 0:
         raise RuntimeError(p.stderr.strip().splitlines()[-1] if p.stderr.strip() else "Link nahi chala")
@@ -89,9 +90,9 @@ def download():
     tmp = tempfile.mkdtemp()
     out = os.path.join(tmp, "%(title).80s.%(ext)s")
     if kind == "audio":
-        cmd = [YTDLP, "--no-playlist", "-f", "ba[ext=m4a]/ba/b", "-o", out, url]
+        cmd = [YTDLP] + EXTRA + ["--no-playlist", "-f", "ba[ext=m4a]/ba/b", "-o", out, url]
     else:
-        cmd = [YTDLP, "--no-playlist", "-f", "b[ext=mp4]/b", "-o", out, url]
+        cmd = [YTDLP] + EXTRA + ["--no-playlist", "-f", "b[ext=mp4]/b", "-o", out, url]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     files = [os.path.join(tmp, f) for f in os.listdir(tmp)]
     if p.returncode != 0 or not files:
